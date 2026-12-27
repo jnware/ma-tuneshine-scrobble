@@ -1,0 +1,6 @@
+{
+  "manifest": {
+    "name": "Tuneshine Scrobbler",
+    "description": "Sends the currently playing track to Tuneshine devices on your local network."
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "type": "plugin",
+  "domain": "tuneshine_scrobble",
+  "stage": "alpha",
+  "name": "Tuneshine Scrobbler",
+  "description": "Sends the currently playing track to Tuneshine devices on your local network.",
+  "codeowners": ["@jnware"],
+  "provides": ["scrobble"],
+  "requirements": [],
+  "documentation": "https://github.com/jnware/ma-tuneshine-scrobble#readme",
+  "multi_instance": false,
+  "builtin": false,
+  "mdns_discovery": ["_tuneshine._tcp.local."]
+}

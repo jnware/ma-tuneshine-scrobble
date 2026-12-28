@@ -9,12 +9,14 @@ from typing import TYPE_CHECKING, Final
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, MediaType, ProviderFeature
+from music_assistant_models.errors import MediaNotFoundError
 from zeroconf import ServiceStateChange
 
 from music_assistant.helpers.scrobbler import ScrobblerConfig
 from music_assistant.models.plugin import PluginProvider
 
 from .api import TuneshineApiError, TuneshineDevice
+from .images import TuneshineImageError, encode_tuneshine_webp, get_placeholder_webp
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -74,6 +76,7 @@ class TuneshineScrobbleProvider(PluginProvider):
             self.logger,
             ScrobblerConfig.create_from_config(self.config),
             self._devices,
+            mass=self.mass,
             target_device_id=(None if selected_device_id == ALL_TUNESHINES else selected_device_id),
         )
 
@@ -131,12 +134,15 @@ class TuneshineScrobbleHandler:
         logger: logging.Logger,
         config: ScrobblerConfig,
         devices: dict[str, TuneshineDevice],
+        *,
+        mass: MusicAssistant,
         target_device_id: str | None = None,
     ) -> None:
         """Initialize."""
         self.logger = logger
         self.config = config
         self.devices = devices
+        self.mass = mass
         self.target_device_id = target_device_id
         self._in_flight: set[tuple[str, str]] = set()
         self._missing_target_logged = False
@@ -164,15 +170,37 @@ class TuneshineScrobbleHandler:
                 self._missing_target_logged = True
             return
 
+        if not devices:
+            return
+
         if not report.is_playing:
             for device in devices:
                 if device.last_uri == report.uri:
                     device.last_uri = None
             return
 
+        if all(device.last_uri == report.uri for device in devices):
+            return
+
         metadata = self._track_metadata(report)
+        image_data: bytes | None = None
+        if report.image_url:
+            try:
+                thumbnail = await self.mass.metadata.get_thumbnail(
+                    report.image_url,
+                    provider="builtin",
+                    size=64,
+                    image_format="PNG",
+                )
+                if not isinstance(thumbnail, bytes):
+                    raise TuneshineImageError("Music Assistant returned non-binary artwork")
+                image_data = await asyncio.to_thread(encode_tuneshine_webp, thumbnail)
+            except (MediaNotFoundError, TuneshineImageError) as err:
+                self.logger.warning("Unable to process artwork for %s: %s", report.uri, err)
+        if image_data is None and not metadata.get("imageUrl"):
+            image_data = await asyncio.to_thread(get_placeholder_webp, report.album, report.artist)
         await asyncio.gather(
-            *(self._update_device(device, report.uri, metadata) for device in devices)
+            *(self._update_device(device, report.uri, metadata, image_data) for device in devices)
         )
 
     def _track_metadata(self, report: MediaItemPlaybackProgressReport) -> dict[str, str]:
@@ -198,7 +226,11 @@ class TuneshineScrobbleHandler:
         return metadata
 
     async def _update_device(
-        self, device: TuneshineDevice, uri: str, metadata: dict[str, str]
+        self,
+        device: TuneshineDevice,
+        uri: str,
+        metadata: dict[str, str],
+        image_data: bytes | None,
     ) -> None:
         """Update one device without resending successful updates to other devices."""
         hardware_id = device.hardware_id
@@ -211,7 +243,7 @@ class TuneshineScrobbleHandler:
 
         self._in_flight.add(request_key)
         try:
-            await device.update_track(metadata)
+            await device.update_track(metadata, image_data)
         except TuneshineApiError as err:
             self.logger.warning("Unable to update Tuneshine %s: %s", device.name, err)
         else:

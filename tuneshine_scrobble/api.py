@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -40,10 +41,29 @@ class TuneshineDevice:
         if isinstance(state.get("name"), str) and state["name"]:
             self.name = state["name"]
 
-    async def update_track(self, metadata: Mapping[str, str]) -> None:
-        """Send track metadata and optional artwork to POST /image."""
+    async def update_track(
+        self, metadata: Mapping[str, str], image_data: bytes | None = None
+    ) -> None:
+        """Send a processed image, falling back to the device fetching its image URL."""
         async with self._update_lock:
-            result = await self._request_json("POST", "/image", json_body=metadata)
+            if image_data is not None:
+                form_data = aiohttp.FormData()
+                form_data.add_field(
+                    "image",
+                    image_data,
+                    filename="artwork.webp",
+                    content_type="image/webp",
+                )
+                form_data.add_field(
+                    "metadata",
+                    json.dumps(metadata),
+                    content_type="application/json",
+                )
+                result = await self._request_json("POST", "/image", form_data=form_data)
+            elif metadata.get("imageUrl"):
+                result = await self._request_json("POST", "/image", json_body=metadata)
+            else:
+                raise TuneshineApiError("Track update requires image data or an imageUrl")
         if result.get("status") != "ok":
             raise TuneshineApiError("POST /image did not return status 'ok'")
 
@@ -53,6 +73,7 @@ class TuneshineDevice:
         path: str,
         *,
         json_body: Mapping[str, str] | None = None,
+        form_data: aiohttp.FormData | None = None,
     ) -> dict[str, Any]:
         """Make a bounded JSON request and report malformed or failed responses."""
         try:
@@ -60,6 +81,7 @@ class TuneshineDevice:
                 method,
                 f"{self.base_url}{path}",
                 json=json_body,
+                data=form_data,
                 timeout=REQUEST_TIMEOUT,
             ) as response:
                 if response.status >= 400:
@@ -85,14 +107,28 @@ def validate_openapi_spec(spec: object) -> None:
     if not _has_operation(paths, "/state", "get"):
         raise TuneshineApiError("OpenAPI document does not provide GET /state")
 
-    schema = _image_json_schema(paths)
+    post_schema = _image_json_schema(paths, "post")
+    multipart_schema = _image_request_schema(paths, "post", "multipart/form-data")
     components = spec.get("components")
     schemas = components.get("schemas") if isinstance(components, dict) else {}
     if not isinstance(schemas, dict):
         schemas = {}
-    for field in ("trackName", "artistName", "imageUrl"):
-        if not _schema_has_property(schema, field, schemas, frozenset()):
+    metadata_fields = (
+        "trackName",
+        "artistName",
+        "albumName",
+        "serviceName",
+        "itemId",
+        "contentType",
+    )
+    for field in metadata_fields:
+        if not _schema_has_property(post_schema, field, schemas, frozenset()):
             raise TuneshineApiError(f"POST /image schema does not support {field}")
+    if not _schema_has_property(post_schema, "imageUrl", schemas, frozenset()):
+        raise TuneshineApiError("POST /image schema does not support imageUrl")
+    for field in ("image", "metadata"):
+        if not _schema_has_property(multipart_schema, field, schemas, frozenset()):
+            raise TuneshineApiError(f"POST /image multipart schema does not support {field}")
 
 
 def _has_operation(paths: Mapping[str, Any], path: str, method: str) -> bool:
@@ -101,21 +137,28 @@ def _has_operation(paths: Mapping[str, Any], path: str, method: str) -> bool:
     return isinstance(operations, dict) and isinstance(operations.get(method), dict)
 
 
-def _image_json_schema(paths: Mapping[str, Any]) -> object:
-    """Return POST /image's JSON request schema or explain why it is unavailable."""
+def _image_json_schema(paths: Mapping[str, Any], method: str) -> object:
+    """Return an /image operation's JSON request schema or explain why it is unavailable."""
+    return _image_request_schema(paths, method, "application/json")
+
+
+def _image_request_schema(paths: Mapping[str, Any], method: str, content_type: str) -> object:
+    """Return an /image operation's request schema for the requested content type."""
     image_path = paths.get("/image")
-    if not isinstance(image_path, dict) or not isinstance(image_path.get("post"), dict):
-        raise TuneshineApiError("OpenAPI document does not provide POST /image")
-    request_body = image_path["post"].get("requestBody")
+    operation = image_path.get(method) if isinstance(image_path, dict) else None
+    method_name = method.upper()
+    if not isinstance(operation, dict):
+        raise TuneshineApiError(f"OpenAPI document does not provide {method_name} /image")
+    request_body = operation.get("requestBody")
     if not isinstance(request_body, dict):
-        raise TuneshineApiError("POST /image has no request body")
+        raise TuneshineApiError(f"{method_name} /image has no request body")
     content = request_body.get("content")
     if not isinstance(content, dict):
-        raise TuneshineApiError("POST /image has no request content")
-    json_content = content.get("application/json")
-    if not isinstance(json_content, dict):
-        raise TuneshineApiError("POST /image does not accept application/json")
-    return json_content.get("schema")
+        raise TuneshineApiError(f"{method_name} /image has no request content")
+    request_content = content.get(content_type)
+    if not isinstance(request_content, dict):
+        raise TuneshineApiError(f"{method_name} /image does not accept {content_type}")
+    return request_content.get("schema")
 
 
 def _schema_has_property(

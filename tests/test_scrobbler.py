@@ -1,10 +1,13 @@
 """Tests for now-playing reports sent to Tuneshine devices."""
 
 import logging
-from typing import cast
+from io import BytesIO
+from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import MediaType
+from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
+from PIL import Image
 
 from music_assistant.helpers.scrobbler import ScrobblerConfig
 from tests import DOMAIN
@@ -14,6 +17,10 @@ from tuneshine_scrobble import (
     build_target_device_config_entry,
 )
 from tuneshine_scrobble.api import TuneshineApiError, TuneshineDevice
+from tuneshine_scrobble.images import get_album_colors, get_placeholder_webp
+
+if TYPE_CHECKING:
+    from music_assistant import MusicAssistant
 
 
 class _RecordingDevice:
@@ -25,10 +32,41 @@ class _RecordingDevice:
         self.name = "Tuneshine test"
         self.last_uri: str | None = None
         self.payloads: list[dict[str, str]] = []
+        self.images: list[bytes | None] = []
 
-    async def update_track(self, metadata: dict[str, str]) -> None:
+    async def update_track(self, metadata: dict[str, str], image_data: bytes | None = None) -> None:
         """Record one update."""
         self.payloads.append(metadata)
+        self.images.append(image_data)
+
+
+class _FakeMetadata:
+    """Return a known image from the MA thumbnail cache."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[tuple[str, str, int, str]] = []
+
+    async def get_thumbnail(
+        self,
+        path: str,
+        provider: str,
+        size: int,
+        image_format: str,
+    ) -> bytes:
+        self.calls.append((path, provider, size, image_format))
+        if self.fail:
+            raise MediaNotFoundError("test image unavailable")
+        output = BytesIO()
+        Image.new("RGB", (128, 64), color="red").save(output, format="PNG")
+        return output.getvalue()
+
+
+class _FakeMass:
+    """Supply the metadata image controller used by the provider."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.metadata = _FakeMetadata(fail)
 
 
 def _report(
@@ -36,6 +74,7 @@ def _report(
     is_playing: bool = True,
     userid: str = "user-1",
     player_id: str = "player-1",
+    image_url: str | None = "https://images.example/cover.webp",
 ) -> MediaItemPlaybackProgressReport:
     """Build a track report for the handler."""
     return MediaItemPlaybackProgressReport(
@@ -45,7 +84,7 @@ def _report(
         version="Live",
         artist="Artist",
         album="Album",
-        image_url="https://images.example/cover.webp",
+        image_url=image_url,
         duration=200,
         seconds_played=0,
         fully_played=False,
@@ -59,12 +98,14 @@ def _handler(
     device: _RecordingDevice,
     config: ScrobblerConfig | None = None,
     target_device_id: str | None = None,
+    mass: _FakeMass | None = None,
 ) -> TuneshineScrobbleHandler:
     """Create a handler with one in-memory device."""
     return TuneshineScrobbleHandler(
         logging.getLogger(DOMAIN),
         config or ScrobblerConfig(suffix_version=True),
         {"device-1": cast("TuneshineDevice", device)},
+        mass=cast("MusicAssistant", mass or _FakeMass()),
         target_device_id=target_device_id,
     )
 
@@ -89,6 +130,78 @@ async def test_now_playing_updates_immediately_and_deduplicates() -> None:
             "imageUrl": "https://images.example/cover.webp",
         }
     ]
+    assert device.images[0] is not None
+    assert device.images[0].startswith(b"RIFF")
+    assert device.images[0][8:12] == b"WEBP"
+    with Image.open(BytesIO(device.images[0])) as image:
+        assert image.size == (64, 64)
+
+
+async def test_now_playing_without_artwork_uses_ma_placeholder() -> None:
+    """A track without art uploads the deterministic album glyph placeholder."""
+    device = _RecordingDevice()
+    handler = _handler(device)
+
+    await handler.on_media_item_played(_report(image_url=None))
+
+    image_data = device.images[0]
+    assert image_data == get_placeholder_webp("Album", "Artist")
+    assert image_data is not None
+    with Image.open(BytesIO(image_data)) as image:
+        assert image.format == "WEBP"
+        assert image.size == (64, 64)
+    assert device.payloads[0] == {
+        "trackName": "Track (Live)",
+        "artistName": "Artist",
+        "serviceName": "Music Assistant",
+        "itemId": "library://track/1",
+        "contentType": "track",
+        "albumName": "Album",
+    }
+
+
+def test_album_placeholder_colors_are_stable_and_have_aa_contrast() -> None:
+    """The same album gets the same palette and the icon meets WCAG AA contrast."""
+    colors = get_album_colors("Album", "Artist")
+    other_album_colors = get_album_colors("Different album", "Artist")
+
+    assert colors == get_album_colors("Album", "Artist")
+    assert colors == get_album_colors(" album ", "ARTIST")
+    assert colors == get_album_colors("Album", "Another track artist")
+    assert colors != other_album_colors
+    assert _contrast_ratio(*colors) >= 4.5
+    assert _contrast_ratio(*other_album_colors) >= 4.5
+
+
+async def test_artwork_cache_failure_falls_back_to_device_url() -> None:
+    """A cache miss preserves the existing Tuneshine URL-fetch behavior."""
+    device = _RecordingDevice()
+    handler = _handler(device, mass=_FakeMass(fail=True))
+
+    await handler.on_media_item_played(_report())
+
+    assert device.images == [None]
+    assert device.payloads[0]["imageUrl"] == "https://images.example/cover.webp"
+
+
+def _contrast_ratio(first: tuple[int, int, int], second: tuple[int, int, int]) -> float:
+    """Calculate WCAG contrast for the palette assertion."""
+    def relative_luminance(color: tuple[int, int, int]) -> float:
+        channels = [channel / 255 for channel in color]
+        linear_channels = [
+            channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+            for channel in channels
+        ]
+        return sum(
+            channel * weight
+            for channel, weight in zip(linear_channels, (0.2126, 0.7152, 0.0722))
+        )
+
+    first_luminance = relative_luminance(first)
+    second_luminance = relative_luminance(second)
+    return (max(first_luminance, second_luminance) + 0.05) / (
+        min(first_luminance, second_luminance) + 0.05
+    )
 
 
 async def test_resume_reannounces_the_current_track() -> None:
@@ -107,7 +220,10 @@ async def test_multiple_devices_receive_the_track_independently() -> None:
     """A failed device does not prevent another discovered device from updating."""
 
     class _FailingDevice(_RecordingDevice):
-        async def update_track(self, metadata: dict[str, str]) -> None:
+        async def update_track(
+            self, metadata: dict[str, str], image_data: bytes | None = None
+        ) -> None:
+            del metadata, image_data
             raise TuneshineApiError("device unavailable")
 
     first = _RecordingDevice()
@@ -122,6 +238,7 @@ async def test_multiple_devices_receive_the_track_independently() -> None:
             device.hardware_id: cast("TuneshineDevice", device)
             for device in (first, second, failing)
         },
+        mass=cast("MusicAssistant", _FakeMass()),
     )
 
     await handler.on_media_item_played(_report())
@@ -140,6 +257,7 @@ async def test_selected_device_alone_receives_the_track() -> None:
         logging.getLogger(DOMAIN),
         ScrobblerConfig(suffix_version=False),
         {device.hardware_id: cast("TuneshineDevice", device) for device in (first, second)},
+        mass=cast("MusicAssistant", _FakeMass()),
         target_device_id="device-2",
     )
 

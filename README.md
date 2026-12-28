@@ -8,13 +8,20 @@ and does not require a Tuneshine cloud account.
 
 - Discovers devices through `_tuneshine._tcp.local.` mDNS.
 - Checks each device's `/openapi.json` and `/state` before adding it as a target.
-- Posts track metadata and, when available, the track artwork URL to `POST /image`.
+- Uses Music Assistant's thumbnail cache to crop and encode artwork as a 64x64 WebP, then uploads
+  the image bytes and track metadata to `POST /image`.
 - Sends the update when a track starts, rather than waiting for the completed-play threshold.
 - Honors the shared Music Assistant user and player filters.
 - Each plugin instance can target one discovered Tuneshine or all discovered devices (the default).
 
-If a report has no artwork URL, the plugin updates metadata without an image URL; the device may
-keep its current local image. Device behavior should be verified against the firmware in use.
+When a report has no artwork, the plugin draws the UI's `lucide-disc-3` album icon over a
+deterministic colored background based on the normalized album name, falling back to the artist
+when album metadata is absent. The icon/background contrast is at least 4.5:1. If Music Assistant
+cannot process an available artwork URL, the plugin logs a warning and lets the Tuneshine fetch
+that URL directly.
+
+The album glyph is based on Lucide's [Disc3 icon](https://github.com/lucide-icons/lucide/blob/main/icons/disc-3.svg);
+see [NOTICE](./NOTICE).
 
 ## Development
 

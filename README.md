@@ -1,8 +1,8 @@
 # Tuneshine Scrobbler for Music Assistant
 
-A community plugin that sends the currently playing track from Music Assistant to every
-Tuneshine device discovered on the local network. It uses the device's local HTTP API and does
-not require a Tuneshine cloud account.
+A community plugin that sends the currently playing track from Music Assistant to all or one
+selected Tuneshine device discovered on the local network. It uses the device's local HTTP API
+and does not require a Tuneshine cloud account.
 
 ## What it does
 
@@ -11,6 +11,7 @@ not require a Tuneshine cloud account.
 - Posts track metadata and, when available, the track artwork URL to `POST /image`.
 - Sends the update when a track starts, rather than waiting for the completed-play threshold.
 - Honors the shared Music Assistant user and player filters.
+- Each plugin instance can target one discovered Tuneshine or all discovered devices (the default).
 
 If a report has no artwork URL, the plugin updates metadata without an image URL; the device may
 keep its current local image. Device behavior should be verified against the firmware in use.
@@ -26,6 +27,10 @@ uv run pytest
 ```
 
 The tests do not require a physical Tuneshine.
+
+Each plugin instance defaults to **All discovered Tuneshines**. To target one device, add the
+instance, wait for mDNS discovery, then re-open its settings and select that device. If the
+selected device goes offline, updates are held for that device rather than redirected to others.
 
 ### Test with a local Docker Compose server before publication
 

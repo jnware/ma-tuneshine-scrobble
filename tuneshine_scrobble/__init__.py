@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Final
 
-from music_assistant_models.enums import MediaType, ProviderFeature
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
+from music_assistant_models.enums import ConfigEntryType, MediaType, ProviderFeature
 from zeroconf import ServiceStateChange
 
 from music_assistant.helpers.scrobbler import ScrobblerConfig
@@ -15,7 +17,7 @@ from music_assistant.models.plugin import PluginProvider
 from .api import TuneshineApiError, TuneshineDevice
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
+    from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
     from music_assistant_models.provider import ProviderManifest
     from zeroconf.asyncio import AsyncServiceInfo
@@ -25,6 +27,8 @@ if TYPE_CHECKING:
 
 SUPPORTED_FEATURES = {ProviderFeature.SCROBBLE}
 SUPPORTED_MEDIA_TYPES = frozenset({MediaType.TRACK})
+CONF_TARGET_DEVICE: Final = "target_device"
+ALL_TUNESHINES: Final = "all"
 
 
 async def setup(
@@ -35,7 +39,7 @@ async def setup(
 
 
 class TuneshineScrobbleProvider(PluginProvider):
-    """Scrobble current tracks to every discovered Tuneshine device."""
+    """Scrobble current tracks to all or one selected Tuneshine device."""
 
     def __init__(
         self,
@@ -51,16 +55,28 @@ class TuneshineScrobbleProvider(PluginProvider):
         self._handler: TuneshineScrobbleHandler | None = None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """Return the shared scrobbler filters."""
-        return tuple(await ScrobblerConfig.get_shared_config_entries(self.mass, None))
+        """Return the target device choice and shared scrobbler filters."""
+        selected_device_id = self.get_config_value(
+            CONF_TARGET_DEVICE, ALL_TUNESHINES, return_type=str
+        )
+        return (
+            *(await ScrobblerConfig.get_shared_config_entries(self.mass, None)),
+            build_target_device_config_entry(self._devices, selected_device_id),
+        )
 
     async def loaded_in_mass(self) -> None:
         """Create the report handler after provider registration."""
         await super().loaded_in_mass()
+        selected_device_id = self.get_config_value(
+            CONF_TARGET_DEVICE, ALL_TUNESHINES, return_type=str
+        )
         self._handler = TuneshineScrobbleHandler(
             self.logger,
             ScrobblerConfig.create_from_config(self.config),
             self._devices,
+            target_device_id=(
+                None if selected_device_id == ALL_TUNESHINES else selected_device_id
+            ),
         )
 
     async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:
@@ -110,19 +126,22 @@ class TuneshineScrobbleProvider(PluginProvider):
 
 
 class TuneshineScrobbleHandler:
-    """Apply scrobbler filters and update each device once per active track."""
+    """Apply scrobbler filters and update selected devices once per active track."""
 
     def __init__(
         self,
         logger: logging.Logger,
         config: ScrobblerConfig,
         devices: dict[str, TuneshineDevice],
+        target_device_id: str | None = None,
     ) -> None:
         """Initialize."""
         self.logger = logger
         self.config = config
         self.devices = devices
+        self.target_device_id = target_device_id
         self._in_flight: set[tuple[str, str]] = set()
+        self._missing_target_logged = False
 
     async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:
         """Update selected devices when an eligible track starts playing."""
@@ -133,7 +152,20 @@ class TuneshineScrobbleHandler:
         if self.config.mass_playerids and report.player_id not in self.config.mass_playerids:
             return
 
-        devices = list(self.devices.values())
+        if self.target_device_id is None:
+            devices = list(self.devices.values())
+        elif (device := self.devices.get(self.target_device_id)) is not None:
+            devices = [device]
+            self._missing_target_logged = False
+        else:
+            if not self._missing_target_logged:
+                self.logger.warning(
+                    "Selected Tuneshine %s is not discovered; not updating other devices",
+                    self.target_device_id,
+                )
+                self._missing_target_logged = True
+            return
+
         if not report.is_playing:
             for device in devices:
                 if device.last_uri == report.uri:
@@ -189,6 +221,38 @@ class TuneshineScrobbleHandler:
             self.logger.debug("Updated Tuneshine %s with track %s", device.name, uri)
         finally:
             self._in_flight.discard(request_key)
+
+
+def build_target_device_config_entry(
+    devices: Mapping[str, TuneshineDevice], selected_device_id: str
+) -> ConfigEntry:
+    """Build the single-device selector, retaining a selected device while it is offline."""
+    options = [
+        ConfigValueOption(value=ALL_TUNESHINES, title="All discovered Tuneshines"),
+        *(
+            ConfigValueOption(
+                value=hardware_id,
+                title=f"{device.name} ({hardware_id})",
+            )
+            for hardware_id, device in sorted(
+                devices.items(), key=lambda item: (item[1].name.casefold(), item[0])
+            )
+        ),
+    ]
+    if selected_device_id != ALL_TUNESHINES and selected_device_id not in devices:
+        options.append(
+            ConfigValueOption(
+                value=selected_device_id,
+                title=f"Unavailable Tuneshine ({selected_device_id})",
+            )
+        )
+    return ConfigEntry(
+        key=CONF_TARGET_DEVICE,
+        type=ConfigEntryType.STRING,
+        required=False,
+        default_value=ALL_TUNESHINES,
+        options=options,
+    )
 
 
 def _base_url_from_service(info: AsyncServiceInfo) -> str:

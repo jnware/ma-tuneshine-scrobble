@@ -8,7 +8,11 @@ from music_assistant_models.playback_progress_report import MediaItemPlaybackPro
 
 from music_assistant.helpers.scrobbler import ScrobblerConfig
 from tests import DOMAIN
-from tuneshine_scrobble import TuneshineScrobbleHandler
+from tuneshine_scrobble import (
+    ALL_TUNESHINES,
+    TuneshineScrobbleHandler,
+    build_target_device_config_entry,
+)
 from tuneshine_scrobble.api import TuneshineApiError, TuneshineDevice
 
 
@@ -52,13 +56,16 @@ def _report(
 
 
 def _handler(
-    device: _RecordingDevice, config: ScrobblerConfig | None = None
+    device: _RecordingDevice,
+    config: ScrobblerConfig | None = None,
+    target_device_id: str | None = None,
 ) -> TuneshineScrobbleHandler:
     """Create a handler with one in-memory device."""
     return TuneshineScrobbleHandler(
         logging.getLogger(DOMAIN),
         config or ScrobblerConfig(suffix_version=True),
         {"device-1": cast("TuneshineDevice", device)},
+        target_device_id=target_device_id,
     )
 
 
@@ -122,6 +129,53 @@ async def test_multiple_devices_receive_the_track_independently() -> None:
     assert len(first.payloads) == 1
     assert len(second.payloads) == 1
     assert failing.payloads == []
+
+
+async def test_selected_device_alone_receives_the_track() -> None:
+    """A device selection prevents other discovered Tuneshines from getting the track."""
+    first = _RecordingDevice()
+    second = _RecordingDevice()
+    second.hardware_id = "device-2"
+    handler = TuneshineScrobbleHandler(
+        logging.getLogger(DOMAIN),
+        ScrobblerConfig(suffix_version=False),
+        {
+            device.hardware_id: cast("TuneshineDevice", device)
+            for device in (first, second)
+        },
+        target_device_id="device-2",
+    )
+
+    await handler.on_media_item_played(_report())
+
+    assert first.payloads == []
+    assert len(second.payloads) == 1
+
+
+async def test_unavailable_selected_device_does_not_fall_back_to_all() -> None:
+    """An offline selected device does not redirect updates to other Tuneshines."""
+    device = _RecordingDevice()
+    handler = _handler(device, target_device_id="offline-device")
+
+    await handler.on_media_item_played(_report())
+
+    assert device.payloads == []
+
+
+def test_target_device_selector_defaults_to_all_and_preserves_offline_selection() -> None:
+    """The selector offers All by default and keeps a chosen offline device visible."""
+    device = _RecordingDevice()
+    entry = build_target_device_config_entry(
+        {"device-1": cast("TuneshineDevice", device)},
+        selected_device_id="offline-device",
+    )
+
+    assert entry.default_value == ALL_TUNESHINES
+    assert {option.value for option in entry.options} == {
+        ALL_TUNESHINES,
+        "device-1",
+        "offline-device",
+    }
 
 
 async def test_scrobbler_filters_are_applied() -> None:

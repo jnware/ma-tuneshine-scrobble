@@ -10,10 +10,11 @@ from io import BytesIO
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
 TUNESHINE_IMAGE_SIZE = (64, 64)
-_WCAG_AA_CONTRAST = 4.5
+_MIN_CONTRAST_RATIO = 2.5
+_MIN_COLOR_LUMINANCE = 0.30
 _UPSCALE = 4
-_ALBUM_ICON_SCALE = 1.8
-_MIN_COLOR_LIGHTNESS = 5
+_ALBUM_ICON_SCALE = 2.2
+_MIN_COLOR_LIGHTNESS = 25
 _MAX_COLOR_LIGHTNESS = 95
 _FOREGROUND_HUE_OFFSETS = tuple(0.28 + index * 0.04 for index in range(12))
 RGBColor = tuple[int, int, int]
@@ -40,7 +41,7 @@ def encode_tuneshine_webp(image_data: bytes) -> bytes:
 
 
 def get_album_colors(album: str | None, artist: str | None) -> tuple[RGBColor, RGBColor]:
-    """Return deterministic background and icon colors with WCAG AA contrast."""
+    """Return deterministic bright background and icon colors with moderate contrast."""
     album_key = " ".join((album or "").split()).casefold()
     artist_key = " ".join((artist or "").split()).casefold()
     digest = hashlib.sha256((album_key or artist_key or "unknown album").encode()).digest()
@@ -48,40 +49,63 @@ def get_album_colors(album: str | None, artist: str | None) -> tuple[RGBColor, R
     background_hue = int.from_bytes(digest[0:4]) / 0xFFFFFFFF
     background_saturation = 0.78 + digest[5] / 255 * 0.20
     foreground_saturation = 0.72 + digest[7] / 255 * 0.28
-    preferred_lightness = 0.28 + digest[4] / 255 * 0.32
     preferred_offset_index = digest[6] % len(_FOREGROUND_HUE_OFFSETS)
-    preferred_lightness_percent = round(preferred_lightness * 100)
-    background_lightnesses = [preferred_lightness_percent / 100]
-    for distance in range(1, 91):
-        background_lightnesses.extend(
-            candidate / 100
-            for candidate in (
-                preferred_lightness_percent - distance,
-                preferred_lightness_percent + distance,
-            )
-            if _MIN_COLOR_LIGHTNESS <= candidate <= _MAX_COLOR_LIGHTNESS
-        )
+    return _find_bright_palette(
+        background_hue,
+        background_saturation,
+        foreground_saturation,
+        preferred_offset_index,
+    )
 
-    for lightness in background_lightnesses:
-        background = _hls_to_rgb(background_hue, lightness, background_saturation)
-        for offset_index in range(len(_FOREGROUND_HUE_OFFSETS)):
-            offset = _FOREGROUND_HUE_OFFSETS[
-                (preferred_offset_index + offset_index) % len(_FOREGROUND_HUE_OFFSETS)
-            ]
-            foreground_hue = (background_hue + offset) % 1
-            foregrounds = []
-            for candidate_lightness in range(_MIN_COLOR_LIGHTNESS, _MAX_COLOR_LIGHTNESS + 1):
-                foreground = _hls_to_rgb(
-                    foreground_hue,
-                    candidate_lightness / 100,
-                    foreground_saturation,
+
+def _find_bright_palette(
+    background_hue: float,
+    background_saturation: float,
+    foreground_saturation: float,
+    preferred_offset_index: int,
+) -> tuple[RGBColor, RGBColor]:
+    """Choose the brightest deterministic pair that meets the moderate contrast floor."""
+    backgrounds = _bright_color_candidates(background_hue, background_saturation)
+    best_palette: tuple[RGBColor, RGBColor] | None = None
+    best_score: tuple[float, float, float] | None = None
+    for offset_index in range(len(_FOREGROUND_HUE_OFFSETS)):
+        offset = _FOREGROUND_HUE_OFFSETS[
+            (preferred_offset_index + offset_index) % len(_FOREGROUND_HUE_OFFSETS)
+        ]
+        foreground_hue = (background_hue + offset) % 1
+        foregrounds = _bright_color_candidates(foreground_hue, foreground_saturation)
+        for background, background_luminance in backgrounds:
+            for foreground, foreground_luminance in foregrounds:
+                lighter = max(background_luminance, foreground_luminance)
+                darker = min(background_luminance, foreground_luminance)
+                contrast_ratio = (lighter + 0.05) / (darker + 0.05)
+                if contrast_ratio < _MIN_CONTRAST_RATIO:
+                    continue
+                score = (
+                    darker,
+                    background_luminance + foreground_luminance,
+                    -contrast_ratio,
                 )
-                if _contrast_ratio(foreground, background) >= _WCAG_AA_CONTRAST:
-                    foregrounds.append(foreground)
-            if foregrounds:
-                foreground = foregrounds[int.from_bytes(digest[11:15]) % len(foregrounds)]
-                return background, foreground
-    raise TuneshineImageError("Could not generate a colorful high-contrast album palette")
+                if best_score is None or score > best_score:
+                    best_palette = background, foreground
+                    best_score = score
+
+    if best_palette is None:
+        raise TuneshineImageError(
+            "Could not generate a bright, moderately contrasted album palette"
+        )
+    return best_palette
+
+
+def _bright_color_candidates(hue: float, saturation: float) -> list[tuple[RGBColor, float]]:
+    """Return saturated colors above the Tuneshine luminance floor."""
+    candidates = []
+    for lightness in range(_MIN_COLOR_LIGHTNESS, _MAX_COLOR_LIGHTNESS + 1):
+        color = _hls_to_rgb(hue, lightness / 100, saturation)
+        luminance = _relative_luminance(color)
+        if luminance >= _MIN_COLOR_LUMINANCE:
+            candidates.append((color, luminance))
+    return candidates
 
 
 @lru_cache(maxsize=256)
@@ -144,14 +168,6 @@ def get_placeholder_webp(album: str | None, artist: str | None) -> bytes:
 def _hls_to_rgb(hue: float, lightness: float, saturation: float) -> RGBColor:
     red, green, blue = colorsys.hls_to_rgb(hue, lightness, saturation)
     return round(red * 255), round(green * 255), round(blue * 255)
-
-
-def _contrast_ratio(first: RGBColor, second: RGBColor) -> float:
-    first_luminance = _relative_luminance(first)
-    second_luminance = _relative_luminance(second)
-    lighter = max(first_luminance, second_luminance)
-    darker = min(first_luminance, second_luminance)
-    return (lighter + 0.05) / (darker + 0.05)
 
 
 def _relative_luminance(color: RGBColor) -> float:

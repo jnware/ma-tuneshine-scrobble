@@ -161,8 +161,8 @@ async def test_now_playing_without_artwork_uses_ma_placeholder() -> None:
     }
 
 
-def test_album_placeholder_colors_are_stable_and_have_aa_contrast() -> None:
-    """The same album gets the same palette and the icon meets WCAG AA contrast."""
+def test_album_placeholder_colors_are_stable_and_bright_with_moderate_contrast() -> None:
+    """The same album gets bright, distinct colors with readable moderate contrast."""
     colors = get_album_colors("Album", "Artist")
     other_album_colors = get_album_colors("Different album", "Artist")
 
@@ -171,7 +171,9 @@ def test_album_placeholder_colors_are_stable_and_have_aa_contrast() -> None:
     assert colors == get_album_colors("Album", "Another track artist")
     assert colors != other_album_colors
     for palette in (colors, other_album_colors):
-        assert _contrast_ratio(*palette) >= 4.5
+        assert _contrast_ratio(*palette) >= 2.5
+        assert _relative_luminance(palette[0]) >= 0.30
+        assert _relative_luminance(palette[1]) >= 0.30
         background_hue, _, background_saturation = colorsys.rgb_to_hls(
             *(channel / 255 for channel in palette[0])
         )
@@ -186,7 +188,7 @@ def test_album_placeholder_colors_are_stable_and_have_aa_contrast() -> None:
 
 
 def test_placeholder_icon_fills_most_of_the_square() -> None:
-    """The Lucide disc glyph spans at least 60 percent of the image."""
+    """The Lucide disc glyph spans at least 65 percent of the image."""
     background, _ = get_album_colors("Album", "Artist")
     image = Image.open(BytesIO(get_placeholder_webp("Album", "Artist"))).convert("RGB")
     icon_points = []
@@ -204,8 +206,8 @@ def test_placeholder_icon_fills_most_of_the_square() -> None:
                 icon_points.append((x, y))
 
     assert icon_points
-    assert max(x for x, _ in icon_points) - min(x for x, _ in icon_points) + 1 >= 38
-    assert max(y for _, y in icon_points) - min(y for _, y in icon_points) + 1 >= 38
+    assert max(x for x, _ in icon_points) - min(x for x, _ in icon_points) + 1 >= 42
+    assert max(y for _, y in icon_points) - min(y for _, y in icon_points) + 1 >= 42
 
 
 async def test_artwork_cache_failure_falls_back_to_device_url() -> None:
@@ -221,26 +223,27 @@ async def test_artwork_cache_failure_falls_back_to_device_url() -> None:
 
 def _contrast_ratio(first: tuple[int, int, int], second: tuple[int, int, int]) -> float:
     """Calculate WCAG contrast for the palette assertion."""
-
-    def relative_luminance(color: tuple[int, int, int]) -> float:
-        channels = [channel / 255 for channel in color]
-        linear_channels = [
-            channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
-            for channel in channels
-        ]
-        return sum(
-            channel * weight
-            for channel, weight in zip(
-                linear_channels,
-                (0.2126, 0.7152, 0.0722),
-                strict=True,
-            )
-        )
-
-    first_luminance = relative_luminance(first)
-    second_luminance = relative_luminance(second)
+    first_luminance = _relative_luminance(first)
+    second_luminance = _relative_luminance(second)
     return (max(first_luminance, second_luminance) + 0.05) / (
         min(first_luminance, second_luminance) + 0.05
+    )
+
+
+def _relative_luminance(color: tuple[int, int, int]) -> float:
+    """Calculate WCAG relative luminance for an RGB color."""
+    channels = [channel / 255 for channel in color]
+    linear_channels = [
+        channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+        for channel in channels
+    ]
+    return sum(
+        channel * weight
+        for channel, weight in zip(
+            linear_channels,
+            (0.2126, 0.7152, 0.0722),
+            strict=True,
+        )
     )
 
 

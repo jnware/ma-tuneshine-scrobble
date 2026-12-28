@@ -212,15 +212,15 @@ def test_placeholder_icon_fills_most_of_the_square() -> None:
     assert max(y for _, y in icon_points) - min(y for _, y in icon_points) + 1 >= 44
 
 
-async def test_artwork_cache_failure_falls_back_to_device_url() -> None:
-    """A cache miss preserves the existing Tuneshine URL-fetch behavior."""
+async def test_artwork_cache_failure_uses_placeholder_without_unavailable_url() -> None:
+    """A cache miss uploads placeholder art instead of retrying the unavailable URL."""
     device = _RecordingDevice()
     handler = _handler(device, mass=_FakeMass(fail=True))
 
     await handler.on_media_item_played(_report())
 
-    assert device.images == [None]
-    assert device.payloads[0]["imageUrl"] == "https://images.example/cover.webp"
+    assert device.images == [get_placeholder_webp("Album", "Artist")]
+    assert "imageUrl" not in device.payloads[0]
 
 
 def _contrast_ratio(first: tuple[int, int, int], second: tuple[int, int, int]) -> float:

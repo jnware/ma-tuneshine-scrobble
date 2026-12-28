@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
-import pytest
 from music_assistant_models.provider import ProviderManifest
 
 from music_assistant import providers
@@ -76,8 +75,7 @@ def test_icon_only_draws() -> None:
     """The icon is a small SVG without scripts, event handlers or references out of the file."""
     # a first check; the catalog checks the icon in full, see the README
     path = PROVIDER / "icon.svg"
-    if not path.exists():
-        pytest.skip("the provider has no icon.svg")
+    assert path.is_file(), "the provider package has no icon.svg"
     content = path.read_text(encoding="utf-8")
     assert len(content.encode()) <= MAX_ICON_BYTES, "the icon is larger than 5 KB"
     assert "<!" not in content.replace("<!--", ""), "the icon holds a declaration"

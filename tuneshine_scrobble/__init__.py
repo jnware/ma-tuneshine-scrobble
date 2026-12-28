@@ -197,7 +197,8 @@ class TuneshineScrobbleHandler:
                 image_data = await asyncio.to_thread(encode_tuneshine_webp, thumbnail)
             except (MediaNotFoundError, TuneshineImageError) as err:
                 self.logger.warning("Unable to process artwork for %s: %s", report.uri, err)
-        if image_data is None and not metadata.get("imageUrl"):
+        if image_data is None:
+            metadata.pop("imageUrl", None)
             image_data = await asyncio.to_thread(get_placeholder_webp, report.album, report.artist)
         await asyncio.gather(
             *(self._update_device(device, report.uri, metadata, image_data) for device in devices)

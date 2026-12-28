@@ -172,23 +172,25 @@ def test_album_placeholder_colors_are_stable_and_bright_with_moderate_contrast()
     assert colors != other_album_colors
     for palette in (colors, other_album_colors):
         assert _contrast_ratio(*palette) >= 2.5
-        assert _relative_luminance(palette[0]) >= 0.30
-        assert _relative_luminance(palette[1]) >= 0.30
-        background_hue, _, background_saturation = colorsys.rgb_to_hls(
+        assert _relative_luminance(palette[0]) >= 0.20
+        assert _relative_luminance(palette[1]) >= 0.20
+        background_hue, background_lightness, background_saturation = colorsys.rgb_to_hls(
             *(channel / 255 for channel in palette[0])
         )
-        foreground_hue, _, foreground_saturation = colorsys.rgb_to_hls(
+        foreground_hue, foreground_lightness, foreground_saturation = colorsys.rgb_to_hls(
             *(channel / 255 for channel in palette[1])
         )
         hue_difference = abs(background_hue - foreground_hue)
 
+        assert 0.25 <= background_lightness <= 0.80
+        assert 0.25 <= foreground_lightness <= 0.80
         assert background_saturation >= 0.7
         assert foreground_saturation >= 0.7
         assert min(hue_difference, 1 - hue_difference) >= 0.25
 
 
 def test_placeholder_icon_fills_most_of_the_square() -> None:
-    """The Lucide disc glyph spans at least 65 percent of the image."""
+    """The Lucide disc glyph spans most of the image."""
     background, _ = get_album_colors("Album", "Artist")
     image = Image.open(BytesIO(get_placeholder_webp("Album", "Artist"))).convert("RGB")
     icon_points = []
@@ -206,8 +208,8 @@ def test_placeholder_icon_fills_most_of_the_square() -> None:
                 icon_points.append((x, y))
 
     assert icon_points
-    assert max(x for x, _ in icon_points) - min(x for x, _ in icon_points) + 1 >= 42
-    assert max(y for _, y in icon_points) - min(y for _, y in icon_points) + 1 >= 42
+    assert max(x for x, _ in icon_points) - min(x for x, _ in icon_points) + 1 >= 44
+    assert max(y for _, y in icon_points) - min(y for _, y in icon_points) + 1 >= 44
 
 
 async def test_artwork_cache_failure_falls_back_to_device_url() -> None:

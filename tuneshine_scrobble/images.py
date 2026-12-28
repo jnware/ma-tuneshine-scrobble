@@ -11,11 +11,11 @@ from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
 TUNESHINE_IMAGE_SIZE = (64, 64)
 _MIN_CONTRAST_RATIO = 2.5
-_MIN_COLOR_LUMINANCE = 0.30
+_MIN_COLOR_LUMINANCE = 0.20
 _UPSCALE = 4
 _ALBUM_ICON_SCALE = 2.2
 _MIN_COLOR_LIGHTNESS = 25
-_MAX_COLOR_LIGHTNESS = 95
+_MAX_COLOR_LIGHTNESS = 80
 _FOREGROUND_HUE_OFFSETS = tuple(0.28 + index * 0.04 for index in range(12))
 RGBColor = tuple[int, int, int]
 

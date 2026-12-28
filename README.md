@@ -19,9 +19,9 @@ Tuneshine. Visit the [official Tuneshine site](https://www.tuneshine.rocks/).
 - Each plugin instance can target one discovered Tuneshine or all discovered devices (the default).
 
 When a report has no artwork, the plugin draws the UI's `lucide-disc-3` album icon at about
-two-thirds of the image size. Its saturated foreground and background colors are distinct and
+three-quarters of the image size. Its saturated foreground and background colors are distinct and
 deterministic from the normalized album name, falling back to the artist when album metadata is
-absent; both colors stay bright with at least 2.5:1 contrast. If Music Assistant cannot process an
+absent; both colors stay vivid with at least 2.5:1 contrast. If Music Assistant cannot process an
 available artwork URL, the plugin logs a warning and lets the Tuneshine fetch that URL directly.
 
 The album glyph is based on Lucide's [Disc3 icon](https://github.com/lucide-icons/lucide/blob/main/icons/disc-3.svg);

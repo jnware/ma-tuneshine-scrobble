@@ -74,9 +74,7 @@ class TuneshineScrobbleProvider(PluginProvider):
             self.logger,
             ScrobblerConfig.create_from_config(self.config),
             self._devices,
-            target_device_id=(
-                None if selected_device_id == ALL_TUNESHINES else selected_device_id
-            ),
+            target_device_id=(None if selected_device_id == ALL_TUNESHINES else selected_device_id),
         )
 
     async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:

@@ -139,10 +139,7 @@ async def test_selected_device_alone_receives_the_track() -> None:
     handler = TuneshineScrobbleHandler(
         logging.getLogger(DOMAIN),
         ScrobblerConfig(suffix_version=False),
-        {
-            device.hardware_id: cast("TuneshineDevice", device)
-            for device in (first, second)
-        },
+        {device.hardware_id: cast("TuneshineDevice", device) for device in (first, second)},
         target_device_id="device-2",
     )
 

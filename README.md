@@ -14,11 +14,11 @@ and does not require a Tuneshine cloud account.
 - Honors the shared Music Assistant user and player filters.
 - Each plugin instance can target one discovered Tuneshine or all discovered devices (the default).
 
-When a report has no artwork, the plugin draws the UI's `lucide-disc-3` album icon over a
-deterministic colored background based on the normalized album name, falling back to the artist
-when album metadata is absent. The icon/background contrast is at least 4.5:1. If Music Assistant
-cannot process an available artwork URL, the plugin logs a warning and lets the Tuneshine fetch
-that URL directly.
+When a report has no artwork, the plugin draws the UI's `lucide-disc-3` album icon at about
+two-thirds of the image size. Its saturated foreground and background colors are distinct and
+deterministic from the normalized album name, falling back to the artist when album metadata is
+absent; contrast is at least 4.5:1. If Music Assistant cannot process an available artwork URL,
+the plugin logs a warning and lets the Tuneshine fetch that URL directly.
 
 The album glyph is based on Lucide's [Disc3 icon](https://github.com/lucide-icons/lucide/blob/main/icons/disc-3.svg);
 see [NOTICE](./NOTICE).

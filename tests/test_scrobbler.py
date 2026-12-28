@@ -1,5 +1,6 @@
 """Tests for now-playing reports sent to Tuneshine devices."""
 
+import colorsys
 import logging
 from io import BytesIO
 from typing import TYPE_CHECKING, cast
@@ -43,7 +44,7 @@ class _RecordingDevice:
 class _FakeMetadata:
     """Return a known image from the MA thumbnail cache."""
 
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
         self.calls: list[tuple[str, str, int, str]] = []
 
@@ -65,8 +66,8 @@ class _FakeMetadata:
 class _FakeMass:
     """Supply the metadata image controller used by the provider."""
 
-    def __init__(self, fail: bool = False) -> None:
-        self.metadata = _FakeMetadata(fail)
+    def __init__(self, *, fail: bool = False) -> None:
+        self.metadata = _FakeMetadata(fail=fail)
 
 
 def _report(
@@ -169,8 +170,42 @@ def test_album_placeholder_colors_are_stable_and_have_aa_contrast() -> None:
     assert colors == get_album_colors(" album ", "ARTIST")
     assert colors == get_album_colors("Album", "Another track artist")
     assert colors != other_album_colors
-    assert _contrast_ratio(*colors) >= 4.5
-    assert _contrast_ratio(*other_album_colors) >= 4.5
+    for palette in (colors, other_album_colors):
+        assert _contrast_ratio(*palette) >= 4.5
+        background_hue, _, background_saturation = colorsys.rgb_to_hls(
+            *(channel / 255 for channel in palette[0])
+        )
+        foreground_hue, _, foreground_saturation = colorsys.rgb_to_hls(
+            *(channel / 255 for channel in palette[1])
+        )
+        hue_difference = abs(background_hue - foreground_hue)
+
+        assert background_saturation >= 0.7
+        assert foreground_saturation >= 0.7
+        assert min(hue_difference, 1 - hue_difference) >= 0.25
+
+
+def test_placeholder_icon_fills_most_of_the_square() -> None:
+    """The Lucide disc glyph spans at least 60 percent of the image."""
+    background, _ = get_album_colors("Album", "Artist")
+    image = Image.open(BytesIO(get_placeholder_webp("Album", "Artist"))).convert("RGB")
+    icon_points = []
+    for y in range(image.height):
+        for x in range(image.width):
+            pixel = image.getpixel((x, y))
+            if (
+                isinstance(pixel, tuple)
+                and max(
+                    abs(channel - background_channel)
+                    for channel, background_channel in zip(pixel, background, strict=True)
+                )
+                > 80
+            ):
+                icon_points.append((x, y))
+
+    assert icon_points
+    assert max(x for x, _ in icon_points) - min(x for x, _ in icon_points) + 1 >= 38
+    assert max(y for _, y in icon_points) - min(y for _, y in icon_points) + 1 >= 38
 
 
 async def test_artwork_cache_failure_falls_back_to_device_url() -> None:
@@ -186,6 +221,7 @@ async def test_artwork_cache_failure_falls_back_to_device_url() -> None:
 
 def _contrast_ratio(first: tuple[int, int, int], second: tuple[int, int, int]) -> float:
     """Calculate WCAG contrast for the palette assertion."""
+
     def relative_luminance(color: tuple[int, int, int]) -> float:
         channels = [channel / 255 for channel in color]
         linear_channels = [
@@ -194,7 +230,11 @@ def _contrast_ratio(first: tuple[int, int, int], second: tuple[int, int, int]) -
         ]
         return sum(
             channel * weight
-            for channel, weight in zip(linear_channels, (0.2126, 0.7152, 0.0722))
+            for channel, weight in zip(
+                linear_channels,
+                (0.2126, 0.7152, 0.0722),
+                strict=True,
+            )
         )
 
     first_luminance = relative_luminance(first)

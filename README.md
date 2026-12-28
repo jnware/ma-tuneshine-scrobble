@@ -4,6 +4,10 @@ A community plugin that sends the currently playing track from Music Assistant t
 selected Tuneshine device discovered on the local network. It uses the device's local HTTP API
 and does not require a Tuneshine cloud account.
 
+The Tuneshine logo identifies the compatible service. Tuneshine and its logo are trademarks of
+Tuneshine, Inc. This independent community plugin is not affiliated with, sponsored, or endorsed by
+Tuneshine. Visit the [official Tuneshine site](https://www.tuneshine.rocks/).
+
 ## What it does
 
 - Discovers devices through `_tuneshine._tcp.local.` mDNS.

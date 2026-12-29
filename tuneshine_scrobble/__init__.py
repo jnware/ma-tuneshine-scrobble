@@ -37,6 +37,10 @@ ALL_TUNESHINES: Final[str] = "all"
 # transitions smoothly instead of flashing blank between artwork updates.
 CLEAR_BUFFER_SECONDS: Final[float] = 2.0
 
+# The most time an unload may spend clearing displays: the server waits for every provider
+# to unload, and a device that no longer answers must not hold the shutdown up.
+CLEAR_ON_UNLOAD_TIMEOUT: Final[float] = 5.0
+
 
 def _clear_task_id(hardware_id: str) -> str:
     """Return the debounce id for a device's pending display clear."""
@@ -102,9 +106,16 @@ class TuneshineScrobbleProvider(PluginProvider):
 
     @override
     async def unload(self, is_removed: bool = False) -> None:
-        """Cancel any pending display clear when the provider unloads."""
+        """
+        Clear every display that still shows a track, then unload the provider.
+
+        A device that keeps its last image would otherwise show it forever: the plugin is gone
+        and will not update it again.
+
+        :param is_removed: True when the provider is removed from the configuration.
+        """
         if self._handler is not None:
-            self._handler.cancel_pending_clears()
+            await self._handler.clear_displays()
             self._handler = None
         await super().unload(is_removed)
 
@@ -241,10 +252,45 @@ class TuneshineScrobbleHandler:
         self.mass.cancel_timer(task_id)
         self.mass.cancel_task(task_id)
 
-    def cancel_pending_clears(self) -> None:
-        """Cancel every pending display clear, e.g. when the provider unloads."""
+    async def clear_displays(self) -> None:
+        """
+        Clear every display that still shows a track, and drop pending clears.
+
+        Called when the provider unloads: nothing will update the devices afterwards, so a
+        display left showing its last track stays that way. A device that cannot be reached is
+        logged and skipped, and the whole attempt is bounded, so a silent device never delays
+        the shutdown of the server.
+        """
         for hardware_id in self.devices:
             self.cancel_clear(hardware_id)
+        try:
+            async with asyncio.timeout(CLEAR_ON_UNLOAD_TIMEOUT):
+                await asyncio.gather(
+                    *(
+                        self._clear_on_unload(device)
+                        for device in self.devices.values()
+                        if device.last_uri is not None
+                    )
+                )
+        except TimeoutError:
+            self.logger.warning(
+                "Clearing Tuneshine displays on unload took longer than %s seconds",
+                CLEAR_ON_UNLOAD_TIMEOUT,
+            )
+
+    async def _clear_on_unload(self, device: TuneshineDevice) -> None:
+        """Clear the display of one device while unloading, never raising."""
+        try:
+            await device.clear_track()
+        except TuneshineApiError as err:
+            self.logger.warning("Unable to clear Tuneshine %s on unload: %s", device.name, err)
+        except Exception as err:  # noqa: BLE001 - a failing device must not fail the unload
+            self.logger.warning(
+                "Unexpected error clearing Tuneshine %s on unload: %s", device.name, err
+            )
+        else:
+            device.last_uri = None
+            self.logger.debug("Cleared Tuneshine %s on unload", device.name)
 
     def _schedule_clear(self, device: TuneshineDevice, uri: str) -> None:
         """Schedule a clear after the buffer, replacing any pending one."""

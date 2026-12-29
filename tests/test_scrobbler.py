@@ -347,21 +347,56 @@ async def test_next_track_replaces_artwork_without_clearing() -> None:
     ]
 
 
-async def test_unload_cancels_pending_clears() -> None:
-    """Unloading the provider drops a clear that is still waiting out the buffer."""
+async def test_unload_clears_the_display() -> None:
+    """Unloading clears the display instead of leaving the last track on it."""
+    device = _RecordingDevice()
+    handler = _handler(device)
+
+    await handler.on_media_item_played(_report())
+    await handler.clear_displays()
+
+    assert device.clears == 1
+    assert device.last_uri is None
+
+
+async def test_unload_clears_only_devices_showing_a_track() -> None:
+    """A device that never got a track is not asked to clear its display."""
+    device = _RecordingDevice()
+    handler = _handler(device)
+
+    await handler.clear_displays()
+
+    assert device.clears == 0
+
+
+async def test_unload_replaces_a_pending_clear_with_one_now() -> None:
+    """A clear still waiting out the buffer is sent at once when unloading."""
     device = _RecordingDevice()
     handler = _handler(device)
 
     await handler.on_media_item_played(_report())
     await handler.on_media_item_played(_report(is_playing=False))
 
-    handler.cancel_pending_clears()
-    for _ in range(100):
-        if device.clears == 1:
-            break
-        await asyncio.sleep(0.1)
+    await handler.clear_displays()
 
-    assert device.clears == 0
+    assert device.clears == 1
+    assert device.last_uri is None
+
+
+async def test_unload_clear_failure_is_only_logged() -> None:
+    """A device that does not answer on unload is logged, not raised."""
+
+    class _FailingClearDevice(_RecordingDevice):
+        async def clear_track(self) -> None:
+            raise TuneshineApiError("device unavailable")
+
+    device = _FailingClearDevice()
+    handler = _handler(device)
+
+    await handler.on_media_item_played(_report())
+    await handler.clear_displays()
+
+    assert device.last_uri == "library://track/1"
 
 
 async def test_clear_failure_does_not_block_other_devices() -> None:

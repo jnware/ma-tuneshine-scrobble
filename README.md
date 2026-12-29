@@ -23,6 +23,9 @@ Once installed, add it as a music source under **Settings > Music sources**.
   returns to its idle image. The short delay lets the next track take over the display first: a
   track change moves straight from artwork to artwork, and a pause followed by a resume keeps the
   current artwork on the display.
+- Also clears the display when the plugin is removed or the Music Assistant server shuts down, so
+  a Tuneshine is not left showing the last track until it is next updated. A device that cannot be
+  reached then is logged and skipped rather than delaying the shutdown.
 - Honors the shared Music Assistant user and player filters (who and which players are sent to).
 - Each plugin instance targets one discovered Tuneshine, or all discovered Tuneshine devices (the
   default).

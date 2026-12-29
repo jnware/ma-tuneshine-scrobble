@@ -67,6 +67,13 @@ class TuneshineDevice:
         if result.get("status") != "ok":
             raise TuneshineApiError("POST /image did not return status 'ok'")
 
+    async def clear_track(self) -> None:
+        """Remove the current local image so the device returns to its idle image."""
+        async with self._update_lock:
+            result = await self._request_json("DELETE", "/image")
+        if result.get("status") != "ok":
+            raise TuneshineApiError("DELETE /image did not return status 'ok'")
+
     async def _request_json(
         self,
         method: str,

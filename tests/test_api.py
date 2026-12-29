@@ -173,3 +173,21 @@ async def test_update_track_uses_image_url_if_server_processing_failed() -> None
         await device.update_track(metadata)
 
     assert received == {"content_type": "application/json", "metadata": metadata}
+
+
+async def test_clear_track_sends_delete_image() -> None:
+    """Clearing now playing issues DELETE /image on the device."""
+    methods: list[str] = []
+
+    async def handle_image(request: web.Request) -> web.Response:
+        methods.append(request.method)
+        return web.json_response({"status": "ok"})
+
+    app = web.Application()
+    app.router.add_delete("/image", handle_image)
+
+    async with TestServer(app) as server, ClientSession() as session:
+        device = TuneshineDevice(session, str(server.make_url("/")))
+        await device.clear_track()
+
+    assert methods == ["DELETE"]

@@ -157,9 +157,7 @@ class TuneshineScrobbleHandler:
             return
 
         if not report.is_playing:
-            for device in devices:
-                if device.last_uri == report.uri:
-                    device.last_uri = None
+            await asyncio.gather(*(self._clear_device(device, report.uri) for device in devices))
             return
 
         if all(device.last_uri == report.uri for device in devices):
@@ -267,6 +265,18 @@ class TuneshineScrobbleHandler:
             self.logger.debug("Updated Tuneshine %s with track %s", device.name, uri)
         finally:
             self._in_flight.discard(request_key)
+
+    async def _clear_device(self, device: TuneshineDevice, uri: str) -> None:
+        """Clear one device when playback stops for the track it is showing."""
+        if device.last_uri != uri:
+            return
+        device.last_uri = None
+        try:
+            await device.clear_track()
+        except TuneshineApiError as err:
+            self.logger.warning("Unable to clear Tuneshine %s: %s", device.name, err)
+        else:
+            self.logger.debug("Cleared Tuneshine %s after track %s stopped", device.name, uri)
 
 
 def build_target_device_config_entry(

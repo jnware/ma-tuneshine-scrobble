@@ -32,6 +32,16 @@ def _spec() -> dict[str, object]:
                         }
                     },
                 },
+                "delete": {
+                    "operationId": "deleteImage",
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {"$ref": "#/components/schemas/TrackMetadata"}
+                            }
+                        }
+                    },
+                },
             },
         },
         "components": {
@@ -75,6 +85,18 @@ def test_openapi_spec_rejects_missing_image_action() -> None:
     assert isinstance(paths, dict)
     paths["/image"] = {}
     with pytest.raises(TuneshineApiError, match="POST /image"):
+        validate_openapi_spec(spec)
+
+
+def test_openapi_spec_rejects_missing_delete_image() -> None:
+    """A device without DELETE /image cannot clear now-playing displays."""
+    spec = _spec()
+    paths = spec["paths"]
+    assert isinstance(paths, dict)
+    image_path = paths["/image"]
+    assert isinstance(image_path, dict)
+    image_path.pop("delete")
+    with pytest.raises(TuneshineApiError, match="DELETE /image"):
         validate_openapi_spec(spec)
 
 

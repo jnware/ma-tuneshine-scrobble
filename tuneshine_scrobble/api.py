@@ -104,6 +104,24 @@ class TuneshineDevice:
         return payload
 
 
+def _validate_metadata_schema(
+    post_schema: object,
+    schemas: Mapping[str, Any],
+) -> None:
+    """Require every track metadata field the plugin sends to be supported."""
+    metadata_fields = (
+        "trackName",
+        "artistName",
+        "albumName",
+        "serviceName",
+        "itemId",
+        "contentType",
+    )
+    for field in metadata_fields:
+        if not _schema_has_property(post_schema, field, schemas, frozenset()):
+            raise TuneshineApiError(f"POST /image schema does not support {field}")
+
+
 def validate_openapi_spec(spec: object) -> None:
     """Require the state and image operations and the metadata fields this plugin sends."""
     if not isinstance(spec, dict):
@@ -120,22 +138,15 @@ def validate_openapi_spec(spec: object) -> None:
     schemas = components.get("schemas") if isinstance(components, dict) else {}
     if not isinstance(schemas, dict):
         schemas = {}
-    metadata_fields = (
-        "trackName",
-        "artistName",
-        "albumName",
-        "serviceName",
-        "itemId",
-        "contentType",
-    )
-    for field in metadata_fields:
-        if not _schema_has_property(post_schema, field, schemas, frozenset()):
-            raise TuneshineApiError(f"POST /image schema does not support {field}")
+    _validate_metadata_schema(post_schema, schemas)
     if not _schema_has_property(post_schema, "imageUrl", schemas, frozenset()):
         raise TuneshineApiError("POST /image schema does not support imageUrl")
     for field in ("image", "metadata"):
         if not _schema_has_property(multipart_schema, field, schemas, frozenset()):
             raise TuneshineApiError(f"POST /image multipart schema does not support {field}")
+
+    if not _has_operation(paths, "/image", "delete"):
+        raise TuneshineApiError("OpenAPI document does not provide DELETE /image")
 
 
 def _has_operation(paths: Mapping[str, Any], path: str, method: str) -> bool:

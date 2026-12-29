@@ -3,8 +3,9 @@
 import asyncio
 import colorsys
 import logging
+from collections.abc import Callable
 from io import BytesIO
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import MediaNotFoundError
@@ -71,10 +72,48 @@ class _FakeMetadata:
 
 
 class _FakeMass:
-    """Supply the metadata image controller used by the provider."""
+    """Supply the metadata image and timer controllers used by the provider."""
 
     def __init__(self, *, fail: bool = False) -> None:
         self.metadata = _FakeMetadata(fail=fail)
+        self.timers: dict[str, asyncio.TimerHandle] = {}
+        self.tasks: dict[str, asyncio.Task[None]] = {}
+
+    def call_later(
+        self,
+        delay: float,
+        target: Callable[..., Any],
+        *args: Any,
+        task_id: str | None = None,
+        **kwargs: Any,
+    ) -> asyncio.TimerHandle:
+        """Schedule a debounced call, replacing a pending one under the same id."""
+        if task_id is not None:
+            self.cancel_timer(task_id)
+
+        def _fire() -> None:
+            if task_id is not None:
+                self.timers.pop(task_id, None)
+            task = asyncio.create_task(target(*args, **kwargs))
+            if task_id is not None:
+                self.tasks[task_id] = task
+
+        handle = asyncio.get_running_loop().call_later(delay, _fire)
+        if task_id is not None:
+            self.timers[task_id] = handle
+        return handle
+
+    def cancel_timer(self, task_id: str) -> None:
+        """Cancel a scheduled call that has not fired yet."""
+        handle = self.timers.pop(task_id, None)
+        if handle is not None:
+            handle.cancel()
+
+    def cancel_task(self, task_id: str) -> None:
+        """Cancel a scheduled call that already fired and runs as a task."""
+        task = self.tasks.pop(task_id, None)
+        if task is not None and not task.done():
+            task.cancel()
 
 
 def _report(
@@ -83,10 +122,11 @@ def _report(
     userid: str = "user-1",
     player_id: str = "player-1",
     image_url: str | None = "https://images.example/cover.webp",
+    uri: str = "library://track/1",
 ) -> MediaItemPlaybackProgressReport:
     """Build a track report for the handler."""
     return MediaItemPlaybackProgressReport(
-        uri="library://track/1",
+        uri=uri,
         media_type=MediaType.TRACK,
         name="Track",
         version="Live",
@@ -256,32 +296,72 @@ def _relative_luminance(color: tuple[int, int, int]) -> float:
     )
 
 
-async def test_resume_reannounces_the_current_track() -> None:
-    """A pending clear is cancelled when the same track resumes within the buffer."""
+async def test_resume_cancels_the_pending_clear() -> None:
+    """A pause followed by a resume of the same track never clears the display."""
     device = _RecordingDevice()
     handler = _handler(device)
 
     await handler.on_media_item_played(_report())
     await handler.on_media_item_played(_report(is_playing=False))
 
-    # Pause is debounced; no clear has fired yet.
+    # The pause is debounced: the clear has not fired yet.
     assert device.clears == 0
     assert len(device.payloads) == 1
 
-    # Resume cancels the pending clear and re-announces the track.
+    # Resuming cancels the pending clear, and the device still shows the track,
+    # so there is nothing to resend either.
     await handler.on_media_item_played(_report())
 
     assert device.clears == 0
-    assert len(device.payloads) == 2
+    assert len(device.payloads) == 1
 
-    # Stop again and wait for the buffer: the clear now fires.
+    # Pausing again and waiting out the buffer does clear the display.
     await handler.on_media_item_played(_report(is_playing=False))
     for _ in range(100):
         if device.clears == 1:
             break
         await asyncio.sleep(0.1)
     assert device.clears == 1
-    assert len(device.payloads) == 2
+    assert device.last_uri is None
+    assert len(device.payloads) == 1
+
+
+async def test_next_track_replaces_artwork_without_clearing() -> None:
+    """A track change moves straight from artwork to artwork."""
+    device = _RecordingDevice()
+    handler = _handler(device)
+
+    await handler.on_media_item_played(_report())
+    await handler.on_media_item_played(_report(is_playing=False))
+    await handler.on_media_item_played(_report(uri="library://track/2"))
+
+    # The pending clear of the previous track is cancelled by the new one.
+    for _ in range(100):
+        if device.clears == 1:
+            break
+        await asyncio.sleep(0.1)
+    assert device.clears == 0
+    assert [payload["itemId"] for payload in device.payloads] == [
+        "library://track/1",
+        "library://track/2",
+    ]
+
+
+async def test_unload_cancels_pending_clears() -> None:
+    """Unloading the provider drops a clear that is still waiting out the buffer."""
+    device = _RecordingDevice()
+    handler = _handler(device)
+
+    await handler.on_media_item_played(_report())
+    await handler.on_media_item_played(_report(is_playing=False))
+
+    handler.cancel_pending_clears()
+    for _ in range(100):
+        if device.clears == 1:
+            break
+        await asyncio.sleep(0.1)
+
+    assert device.clears == 0
 
 
 async def test_clear_failure_does_not_block_other_devices() -> None:

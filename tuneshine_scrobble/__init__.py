@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, override
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, MediaType, ProviderFeature
@@ -35,6 +35,11 @@ ALL_TUNESHINES: Final = "all"
 # Seconds to wait before clearing a stopped display, so a quick track change
 # transitions smoothly instead of flashing blank between artwork updates.
 CLEAR_BUFFER_SECONDS: Final = 2.0
+
+
+def _clear_task_id(hardware_id: str) -> str:
+    """Return the debounce id for a device's pending display clear."""
+    return f"tuneshine_clear_{hardware_id}"
 
 
 def _base_url_from_service(info: AsyncServiceInfo) -> str:
@@ -97,6 +102,14 @@ class TuneshineScrobbleProvider(PluginProvider):
             target_device_id=(None if selected_device_id == ALL_TUNESHINES else selected_device_id),
         )
 
+    @override
+    async def unload(self, is_removed: bool = False) -> None:
+        """Cancel any pending display clear when the provider unloads."""
+        if self._handler is not None:
+            self._handler.cancel_pending_clears()
+            self._handler = None
+        await super().unload(is_removed)
+
     async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:
         """Forward a playback report to discovered Tuneshine devices."""
         if self._handler is not None:
@@ -109,6 +122,8 @@ class TuneshineScrobbleProvider(PluginProvider):
         if state_change == ServiceStateChange.Removed:
             hardware_id = self._service_device_ids.pop(name, None)
             if hardware_id is not None:
+                if self._handler is not None:
+                    self._handler.cancel_clear(hardware_id)
                 device = self._devices.pop(hardware_id, None)
                 if device is not None:
                     self.logger.info("Tuneshine %s left the network", device.name)
@@ -171,7 +186,6 @@ class TuneshineScrobbleHandler:
         self.mass = mass
         self.target_device_id = target_device_id
         self._in_flight: set[tuple[str, str]] = set()
-        self._clear_timers: dict[str, asyncio.Task[None]] = {}
         self._missing_target_logged = False
 
     async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:
@@ -184,27 +198,19 @@ class TuneshineScrobbleHandler:
             return
 
         if not report.is_playing:
-            # Playback stopped: schedule a clear after the buffer so a quick
-            # track change transitions smoothly instead of flashing blank.
+            # Playback stopped: only clear once the buffer expires, so the next track
+            # takes over the display instead of it flashing blank between tracks.
             for device in devices:
                 if device.last_uri == report.uri:
                     self._schedule_clear(device, report.uri)
             return
 
-        # A new track is starting: cancel any pending clear for these devices
-        # so the display transitions smoothly from artwork to artwork.
-        clear_cancelled = False
+        # A track is playing again: drop any pending clear, so the artwork of the next
+        # track replaces the current one without the display ever going idle.
         for device in devices:
-            if device.hardware_id in self._clear_timers:
-                clear_cancelled = True
-                # Resuming the same track: clear the last_uri so the update
-                # below actually re-announces it instead of being skipped.
-                device.last_uri = None
             self._cancel_clear(device)
 
-        # If no clear was cancelled and every device already shows this URI,
-        # there is nothing new to send.
-        if not clear_cancelled and all(device.last_uri == report.uri for device in devices):
+        if all(device.last_uri == report.uri for device in devices):
             return
 
         metadata = self._track_metadata(report)
@@ -212,12 +218,6 @@ class TuneshineScrobbleHandler:
         await asyncio.gather(
             *(self._update_device(device, report.uri, metadata, image_data) for device in devices)
         )
-
-    async def unload(self) -> None:
-        """Cancel any pending display clears when the provider is unloaded."""
-        for task in self._clear_timers.values():
-            task.cancel()
-        self._clear_timers.clear()
 
     def _is_eligible_report(self, report: MediaItemPlaybackProgressReport) -> bool:
         """Return whether the playback report matches configured filters."""
@@ -244,31 +244,38 @@ class TuneshineScrobbleHandler:
             self._missing_target_logged = True
         return []
 
+    def cancel_clear(self, hardware_id: str) -> None:
+        """Cancel a pending display clear for one device."""
+        task_id = _clear_task_id(hardware_id)
+        # a timer that already fired lives on as a task under the same id,
+        # so both are needed to cover the pending and the running case
+        self.mass.cancel_timer(task_id)
+        self.mass.cancel_task(task_id)
+
+    def cancel_pending_clears(self) -> None:
+        """Cancel every pending display clear, e.g. when the provider unloads."""
+        for hardware_id in self.devices:
+            self.cancel_clear(hardware_id)
+
     def _schedule_clear(self, device: TuneshineDevice, uri: str) -> None:
-        """Schedule a clear after the buffer, cancelling any previous one."""
-        self._cancel_clear(device)
+        """Schedule a clear after the buffer, replacing any pending one."""
         assert device.hardware_id is not None
-        task = asyncio.create_task(self._clear_after_buffer(device, uri))
-        self._clear_timers[device.hardware_id] = task
+        self.mass.call_later(
+            CLEAR_BUFFER_SECONDS,
+            self._clear_device,
+            device,
+            uri,
+            task_id=_clear_task_id(device.hardware_id),
+        )
 
     def _cancel_clear(self, device: TuneshineDevice) -> None:
-        """Cancel a pending clear for this device."""
+        """Cancel a pending clear for one device."""
         assert device.hardware_id is not None
-        task = self._clear_timers.pop(device.hardware_id, None)
-        if task is not None:
-            task.cancel()
+        self.cancel_clear(device.hardware_id)
 
-    async def _clear_after_buffer(
-        self, device: TuneshineDevice, uri: str, buffer_seconds: float = CLEAR_BUFFER_SECONDS
-    ) -> None:
-        """Wait for the buffer then clear if still showing the same URI."""
-        try:
-            await asyncio.sleep(buffer_seconds)
-        except asyncio.CancelledError:
-            # A new track started before the buffer expired; clear was cancelled.
-            return
+    async def _clear_device(self, device: TuneshineDevice, uri: str) -> None:
+        """Clear a device's display, unless another track took it over meanwhile."""
         if device.last_uri != uri:
-            # A new track started before the buffer expired; no clear needed.
             return
         try:
             await device.clear_track()
@@ -277,10 +284,6 @@ class TuneshineScrobbleHandler:
         else:
             device.last_uri = None
             self.logger.debug("Cleared Tuneshine %s after track %s stopped", device.name, uri)
-        finally:
-            assert device.hardware_id is not None
-            if self._clear_timers.get(device.hardware_id) is asyncio.current_task():
-                self._clear_timers.pop(device.hardware_id, None)
 
     async def _load_artwork(
         self, report: MediaItemPlaybackProgressReport, metadata: dict[str, str]

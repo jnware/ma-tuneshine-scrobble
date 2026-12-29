@@ -32,6 +32,23 @@ SUPPORTED_MEDIA_TYPES = frozenset({MediaType.TRACK})
 CONF_TARGET_DEVICE: Final = "target_device"
 ALL_TUNESHINES: Final = "all"
 
+# Seconds to wait before clearing a stopped display, so a quick track change
+# transitions smoothly instead of flashing blank between artwork updates.
+CLEAR_BUFFER_SECONDS: Final = 2.0
+
+
+def _base_url_from_service(info: AsyncServiceInfo) -> str:
+    """Build the local HTTP URL from a resolved Tuneshine mDNS service."""
+    host = info.server.rstrip(".") if info.server else ""
+    if not host:
+        addresses = info.parsed_addresses()
+        if not addresses:
+            raise TuneshineApiError("mDNS service has no hostname or IP address")
+        host = addresses[0]
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{info.port or 80}"
+
 
 async def setup(
     mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
@@ -91,14 +108,23 @@ class TuneshineScrobbleProvider(PluginProvider):
         """Add, refresh, or remove a Tuneshine discovered through mDNS."""
         if state_change == ServiceStateChange.Removed:
             hardware_id = self._service_device_ids.pop(name, None)
-            if hardware_id and hardware_id not in self._service_device_ids.values():
+            if hardware_id is not None:
                 device = self._devices.pop(hardware_id, None)
-                if device:
+                if device is not None:
                     self.logger.info("Tuneshine %s left the network", device.name)
             return
 
+        await self.service_update(info, name)
+
+    async def service_update(self, info: AsyncServiceInfo | None, name: str) -> None:
+        """React to mDNS discovery announcements for Tuneshine devices."""
         if info is None:
-            self.logger.warning("mDNS reported Tuneshine %s without service information", name)
+            # a device went away: drop it and any pending clear for it
+            hardware_id = self._service_device_ids.pop(name, None)
+            if hardware_id is not None:
+                device = self._devices.pop(hardware_id, None)
+                if device is not None:
+                    self.logger.info("Tuneshine %s left the network", device.name)
             return
 
         try:
@@ -145,6 +171,7 @@ class TuneshineScrobbleHandler:
         self.mass = mass
         self.target_device_id = target_device_id
         self._in_flight: set[tuple[str, str]] = set()
+        self._clear_timers: dict[str, asyncio.Task[None]] = {}
         self._missing_target_logged = False
 
     async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:
@@ -157,10 +184,27 @@ class TuneshineScrobbleHandler:
             return
 
         if not report.is_playing:
-            await asyncio.gather(*(self._clear_device(device, report.uri) for device in devices))
+            # Playback stopped: schedule a clear after the buffer so a quick
+            # track change transitions smoothly instead of flashing blank.
+            for device in devices:
+                if device.last_uri == report.uri:
+                    self._schedule_clear(device, report.uri)
             return
 
-        if all(device.last_uri == report.uri for device in devices):
+        # A new track is starting: cancel any pending clear for these devices
+        # so the display transitions smoothly from artwork to artwork.
+        clear_cancelled = False
+        for device in devices:
+            if device.hardware_id in self._clear_timers:
+                clear_cancelled = True
+                # Resuming the same track: clear the last_uri so the update
+                # below actually re-announces it instead of being skipped.
+                device.last_uri = None
+            self._cancel_clear(device)
+
+        # If no clear was cancelled and every device already shows this URI,
+        # there is nothing new to send.
+        if not clear_cancelled and all(device.last_uri == report.uri for device in devices):
             return
 
         metadata = self._track_metadata(report)
@@ -168,6 +212,12 @@ class TuneshineScrobbleHandler:
         await asyncio.gather(
             *(self._update_device(device, report.uri, metadata, image_data) for device in devices)
         )
+
+    async def unload(self) -> None:
+        """Cancel any pending display clears when the provider is unloaded."""
+        for task in self._clear_timers.values():
+            task.cancel()
+        self._clear_timers.clear()
 
     def _is_eligible_report(self, report: MediaItemPlaybackProgressReport) -> bool:
         """Return whether the playback report matches configured filters."""
@@ -193,6 +243,44 @@ class TuneshineScrobbleHandler:
             )
             self._missing_target_logged = True
         return []
+
+    def _schedule_clear(self, device: TuneshineDevice, uri: str) -> None:
+        """Schedule a clear after the buffer, cancelling any previous one."""
+        self._cancel_clear(device)
+        assert device.hardware_id is not None
+        task = asyncio.create_task(self._clear_after_buffer(device, uri))
+        self._clear_timers[device.hardware_id] = task
+
+    def _cancel_clear(self, device: TuneshineDevice) -> None:
+        """Cancel a pending clear for this device."""
+        assert device.hardware_id is not None
+        task = self._clear_timers.pop(device.hardware_id, None)
+        if task is not None:
+            task.cancel()
+
+    async def _clear_after_buffer(
+        self, device: TuneshineDevice, uri: str, buffer_seconds: float = CLEAR_BUFFER_SECONDS
+    ) -> None:
+        """Wait for the buffer then clear if still showing the same URI."""
+        try:
+            await asyncio.sleep(buffer_seconds)
+        except asyncio.CancelledError:
+            # A new track started before the buffer expired; clear was cancelled.
+            return
+        if device.last_uri != uri:
+            # A new track started before the buffer expired; no clear needed.
+            return
+        try:
+            await device.clear_track()
+        except TuneshineApiError as err:
+            self.logger.warning("Unable to clear Tuneshine %s: %s", device.name, err)
+        else:
+            device.last_uri = None
+            self.logger.debug("Cleared Tuneshine %s after track %s stopped", device.name, uri)
+        finally:
+            assert device.hardware_id is not None
+            if self._clear_timers.get(device.hardware_id) is asyncio.current_task():
+                self._clear_timers.pop(device.hardware_id, None)
 
     async def _load_artwork(
         self, report: MediaItemPlaybackProgressReport, metadata: dict[str, str]
@@ -266,18 +354,6 @@ class TuneshineScrobbleHandler:
         finally:
             self._in_flight.discard(request_key)
 
-    async def _clear_device(self, device: TuneshineDevice, uri: str) -> None:
-        """Clear one device when playback stops for the track it is showing."""
-        if device.last_uri != uri:
-            return
-        device.last_uri = None
-        try:
-            await device.clear_track()
-        except TuneshineApiError as err:
-            self.logger.warning("Unable to clear Tuneshine %s: %s", device.name, err)
-        else:
-            self.logger.debug("Cleared Tuneshine %s after track %s stopped", device.name, uri)
-
 
 def build_target_device_config_entry(
     devices: Mapping[str, TuneshineDevice], selected_device_id: str
@@ -299,26 +375,16 @@ def build_target_device_config_entry(
         options.append(
             ConfigValueOption(
                 value=selected_device_id,
-                title=f"Unavailable Tuneshine ({selected_device_id})",
+                title=f"{selected_device_id} (offline)",
             )
         )
     return ConfigEntry(
         key=CONF_TARGET_DEVICE,
         type=ConfigEntryType.STRING,
-        required=False,
         default_value=ALL_TUNESHINES,
+        value=selected_device_id,
         options=options,
+        label="Target device",
+        description="Send now-playing updates to all discovered Tuneshines or a single device.",
+        required=False,
     )
-
-
-def _base_url_from_service(info: AsyncServiceInfo) -> str:
-    """Build the local HTTP URL from a resolved Tuneshine mDNS service."""
-    host = info.server.rstrip(".") if info.server else ""
-    if not host:
-        addresses = info.parsed_addresses()
-        if not addresses:
-            raise TuneshineApiError("mDNS service has no hostname or IP address")
-        host = addresses[0]
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    return f"http://{host}:{info.port or 80}"

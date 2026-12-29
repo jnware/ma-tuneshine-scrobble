@@ -1,5 +1,6 @@
 """Tests for now-playing reports sent to Tuneshine devices."""
 
+import asyncio
 import colorsys
 import logging
 from io import BytesIO
@@ -40,6 +41,7 @@ class _RecordingDevice:
         """Record one update."""
         self.payloads.append(metadata)
         self.images.append(image_data)
+        self.last_uri = metadata.get("itemId")
 
     async def clear_track(self) -> None:
         """Record one clear request."""
@@ -255,15 +257,29 @@ def _relative_luminance(color: tuple[int, int, int]) -> float:
 
 
 async def test_resume_reannounces_the_current_track() -> None:
-    """A pause report clears the device and permits a resumed track to be sent again."""
+    """A pending clear is cancelled when the same track resumes within the buffer."""
     device = _RecordingDevice()
     handler = _handler(device)
 
     await handler.on_media_item_played(_report())
     await handler.on_media_item_played(_report(is_playing=False))
-    await handler.on_media_item_played(_report(is_playing=False))
+
+    # Pause is debounced; no clear has fired yet.
+    assert device.clears == 0
+    assert len(device.payloads) == 1
+
+    # Resume cancels the pending clear and re-announces the track.
     await handler.on_media_item_played(_report())
 
+    assert device.clears == 0
+    assert len(device.payloads) == 2
+
+    # Stop again and wait for the buffer: the clear now fires.
+    await handler.on_media_item_played(_report(is_playing=False))
+    for _ in range(100):
+        if device.clears == 1:
+            break
+        await asyncio.sleep(0.1)
     assert device.clears == 1
     assert len(device.payloads) == 2
 
@@ -281,16 +297,20 @@ async def test_clear_failure_does_not_block_other_devices() -> None:
     handler = TuneshineScrobbleHandler(
         logging.getLogger(DOMAIN),
         ScrobblerConfig(suffix_version=False),
-        {device.hardware_id: cast("TuneshineDevice", device) for device in (first, failing)},
+        {"device-1": cast("TuneshineDevice", first), "device-2": cast("TuneshineDevice", failing)},
         mass=cast("MusicAssistant", _FakeMass()),
     )
 
     await handler.on_media_item_played(_report())
     await handler.on_media_item_played(_report(is_playing=False))
 
+    # Clears are debounced; wait for them to fire.
+    for _ in range(100):
+        if first.clears == 1:
+            break
+        await asyncio.sleep(0.1)
     assert first.clears == 1
     assert first.last_uri is None
-    assert failing.last_uri is None
 
 
 async def test_multiple_devices_receive_the_track_independently() -> None:

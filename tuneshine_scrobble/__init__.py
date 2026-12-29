@@ -202,8 +202,8 @@ class TuneshineScrobbleHandler:
         if all(device.last_uri == report.uri for device in devices):
             return
 
-        metadata = self._track_metadata(report)
-        image_data = await self._load_artwork(report, metadata)
+        image_data, has_artwork = await self._load_artwork(report)
+        metadata = self._track_metadata(report, include_image_url=has_artwork)
         await asyncio.gather(
             *(self._update_device(device, report.uri, metadata, image_data) for device in devices)
         )
@@ -274,10 +274,14 @@ class TuneshineScrobbleHandler:
             device.last_uri = None
             self.logger.debug("Cleared Tuneshine %s after track %s stopped", device.name, uri)
 
-    async def _load_artwork(
-        self, report: MediaItemPlaybackProgressReport, metadata: dict[str, str]
-    ) -> bytes:
-        """Fetch and encode track artwork, falling back to a generated placeholder."""
+    async def _load_artwork(self, report: MediaItemPlaybackProgressReport) -> tuple[bytes, bool]:
+        """
+        Fetch and encode the artwork of a track, falling back to a generated placeholder.
+
+        :param report: The playback report of the track.
+        :returns: The WebP image data and whether it is the track's artwork (False when the
+            placeholder was drawn).
+        """
         if report.image_url:
             try:
                 thumbnail = await self.mass.metadata.get_thumbnail(
@@ -287,18 +291,27 @@ class TuneshineScrobbleHandler:
                     image_format="PNG",
                 )
                 if isinstance(thumbnail, bytes):
-                    return await asyncio.to_thread(encode_tuneshine_webp, thumbnail)
+                    return await asyncio.to_thread(encode_tuneshine_webp, thumbnail), True
                 self.logger.warning(
                     "Unable to process artwork for %s: Music Assistant returned non-binary artwork",
                     report.uri,
                 )
             except (MediaNotFoundError, TuneshineImageError) as err:
                 self.logger.warning("Unable to process artwork for %s: %s", report.uri, err)
-        metadata.pop("imageUrl", None)
-        return await asyncio.to_thread(get_placeholder_webp, report.album, report.artist)
+        placeholder = await asyncio.to_thread(get_placeholder_webp, report.album, report.artist)
+        return placeholder, False
 
-    def _track_metadata(self, report: MediaItemPlaybackProgressReport) -> dict[str, str]:
-        """Build the metadata accepted by the Tuneshine image endpoint."""
+    def _track_metadata(
+        self, report: MediaItemPlaybackProgressReport, *, include_image_url: bool
+    ) -> dict[str, str]:
+        """
+        Build the metadata accepted by the Tuneshine image endpoint.
+
+        :param report: The playback report of the track.
+        :param include_image_url: Whether the track's own artwork was uploaded. The URL is only
+            passed on then; a placeholder is shown instead of asking the device to fetch an image
+            Music Assistant could not process.
+        """
         track_name = report.name
         if self.config.suffix_version and report.version:
             track_name = f"{track_name} ({report.version})"
@@ -312,7 +325,7 @@ class TuneshineScrobbleHandler:
         }
         if report.album:
             metadata["albumName"] = report.album
-        if report.image_url:
+        if include_image_url and report.image_url:
             if report.image_url.lower().startswith(("http://", "https://")):
                 metadata["imageUrl"] = report.image_url
             else:

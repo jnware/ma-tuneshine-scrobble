@@ -149,27 +149,10 @@ class TuneshineScrobbleHandler:
 
     async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:
         """Update selected devices when an eligible track starts playing."""
-        if report.media_type not in SUPPORTED_MEDIA_TYPES:
-            return
-        if self.config.mass_userids and report.userid not in self.config.mass_userids:
-            return
-        if self.config.mass_playerids and report.player_id not in self.config.mass_playerids:
+        if not self._is_eligible_report(report):
             return
 
-        if self.target_device_id is None:
-            devices = list(self.devices.values())
-        elif (device := self.devices.get(self.target_device_id)) is not None:
-            devices = [device]
-            self._missing_target_logged = False
-        else:
-            if not self._missing_target_logged:
-                self.logger.warning(
-                    "Selected Tuneshine %s is not discovered; not updating other devices",
-                    self.target_device_id,
-                )
-                self._missing_target_logged = True
-            return
-
+        devices = self._resolve_target_devices()
         if not devices:
             return
 
@@ -183,7 +166,40 @@ class TuneshineScrobbleHandler:
             return
 
         metadata = self._track_metadata(report)
-        image_data: bytes | None = None
+        image_data = await self._load_artwork(report, metadata)
+        await asyncio.gather(
+            *(self._update_device(device, report.uri, metadata, image_data) for device in devices)
+        )
+
+    def _is_eligible_report(self, report: MediaItemPlaybackProgressReport) -> bool:
+        """Return whether the playback report matches configured filters."""
+        if report.media_type not in SUPPORTED_MEDIA_TYPES:
+            return False
+        if self.config.mass_userids and report.userid not in self.config.mass_userids:
+            return False
+        return not (
+            self.config.mass_playerids and report.player_id not in self.config.mass_playerids
+        )
+
+    def _resolve_target_devices(self) -> list[TuneshineDevice]:
+        """Return the devices that should receive updates."""
+        if self.target_device_id is None:
+            return list(self.devices.values())
+        if (device := self.devices.get(self.target_device_id)) is not None:
+            self._missing_target_logged = False
+            return [device]
+        if not self._missing_target_logged:
+            self.logger.warning(
+                "Selected Tuneshine %s is not discovered; not updating other devices",
+                self.target_device_id,
+            )
+            self._missing_target_logged = True
+        return []
+
+    async def _load_artwork(
+        self, report: MediaItemPlaybackProgressReport, metadata: dict[str, str]
+    ) -> bytes:
+        """Fetch and encode track artwork, falling back to a generated placeholder."""
         if report.image_url:
             try:
                 thumbnail = await self.mass.metadata.get_thumbnail(
@@ -192,17 +208,16 @@ class TuneshineScrobbleHandler:
                     size=64,
                     image_format="PNG",
                 )
-                if not isinstance(thumbnail, bytes):
-                    raise TuneshineImageError("Music Assistant returned non-binary artwork")
-                image_data = await asyncio.to_thread(encode_tuneshine_webp, thumbnail)
+                if isinstance(thumbnail, bytes):
+                    return await asyncio.to_thread(encode_tuneshine_webp, thumbnail)
+                self.logger.warning(
+                    "Unable to process artwork for %s: Music Assistant returned non-binary artwork",
+                    report.uri,
+                )
             except (MediaNotFoundError, TuneshineImageError) as err:
                 self.logger.warning("Unable to process artwork for %s: %s", report.uri, err)
-        if image_data is None:
-            metadata.pop("imageUrl", None)
-            image_data = await asyncio.to_thread(get_placeholder_webp, report.album, report.artist)
-        await asyncio.gather(
-            *(self._update_device(device, report.uri, metadata, image_data) for device in devices)
-        )
+        metadata.pop("imageUrl", None)
+        return await asyncio.to_thread(get_placeholder_webp, report.album, report.artist)
 
     def _track_metadata(self, report: MediaItemPlaybackProgressReport) -> dict[str, str]:
         """Build the metadata accepted by the Tuneshine image endpoint."""

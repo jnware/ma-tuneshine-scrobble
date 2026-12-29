@@ -136,10 +136,9 @@ async def test_update_track_uploads_webp_as_multipart() -> None:
         "contentType": "track",
     }
 
-    async with TestServer(app) as server:
-        async with ClientSession() as session:
-            device = TuneshineDevice(session, str(server.make_url("/")))
-            await device.update_track(metadata, b"webp-image-data")
+    async with TestServer(app) as server, ClientSession() as session:
+        device = TuneshineDevice(session, str(server.make_url("/")))
+        await device.update_track(metadata, b"webp-image-data")
 
     assert received == {
         "image": b"webp-image-data",
@@ -164,9 +163,8 @@ async def test_update_track_uses_image_url_if_server_processing_failed() -> None
     app.router.add_post("/image", handle_image)
     metadata = {"trackName": "Track", "imageUrl": "https://images.example/cover.webp"}
 
-    async with TestServer(app) as server:
-        async with ClientSession() as session:
-            device = TuneshineDevice(session, str(server.make_url("/")))
-            await device.update_track(metadata)
+    async with TestServer(app) as server, ClientSession() as session:
+        device = TuneshineDevice(session, str(server.make_url("/")))
+        await device.update_track(metadata)
 
     assert received == {"content_type": "application/json", "metadata": metadata}

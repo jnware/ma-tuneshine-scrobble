@@ -35,10 +35,10 @@ class _RecordingDevice:
         self.name = "Tuneshine test"
         self.last_uri: str | None = None
         self.payloads: list[dict[str, str]] = []
-        self.images: list[bytes | None] = []
+        self.images: list[bytes] = []
         self.clears = 0
 
-    async def update_track(self, metadata: dict[str, str], image_data: bytes | None = None) -> None:
+    async def update_track(self, metadata: dict[str, str], image_data: bytes) -> None:
         """Record one update."""
         self.payloads.append(metadata)
         self.images.append(image_data)
@@ -397,9 +397,7 @@ async def test_multiple_devices_receive_the_track_independently() -> None:
     """A failed device does not prevent another discovered device from updating."""
 
     class _FailingDevice(_RecordingDevice):
-        async def update_track(
-            self, metadata: dict[str, str], image_data: bytes | None = None
-        ) -> None:
+        async def update_track(self, metadata: dict[str, str], image_data: bytes) -> None:
             del metadata, image_data
             raise TuneshineApiError("device unavailable")
 

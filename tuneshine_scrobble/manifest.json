@@ -1,14 +1,23 @@
 {
   "type": "plugin",
   "domain": "tuneshine_scrobble",
-  "stage": "alpha",
+  "stage": "beta",
   "name": "Tuneshine Scrobbler",
   "description": "Sends currently playing tracks to selected Tuneshine devices on your local network.",
-  "codeowners": ["@jnware"],
-  "provides": ["scrobble"],
+  "codeowners": [
+    "@jnware"
+  ],
+  "provides": [
+    "scrobble"
+  ],
   "requirements": [],
   "documentation": "https://github.com/jnware/ma-tuneshine-scrobble#readme",
+  "support_url": "https://github.com/jnware/ma-tuneshine-scrobble/issues",
+  "credits": [
+    "The album placeholder draws the [Lucide Disc3 icon](https://github.com/lucide-icons/lucide/blob/main/icons/disc-3.svg)"
+  ],
   "multi_instance": true,
-  "builtin": false,
-  "mdns_discovery": ["_tuneshine._tcp.local."]
+  "mdns_discovery": [
+    "_tuneshine._tcp.local."
+  ]
 }

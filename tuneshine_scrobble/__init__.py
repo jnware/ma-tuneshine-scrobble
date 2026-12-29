@@ -13,6 +13,7 @@ from music_assistant_models.errors import MediaNotFoundError
 from zeroconf import ServiceStateChange
 
 from music_assistant.helpers.scrobbler import ScrobblerConfig
+from music_assistant.helpers.util import format_ip_for_url, get_ip_addresses_from_zeroconf
 from music_assistant.models.plugin import PluginProvider
 
 from .api import TuneshineApiError, TuneshineDevice
@@ -27,14 +28,14 @@ if TYPE_CHECKING:
     from music_assistant import MusicAssistant
     from music_assistant.models import ProviderInstanceType
 
-SUPPORTED_FEATURES = {ProviderFeature.SCROBBLE}
-SUPPORTED_MEDIA_TYPES = frozenset({MediaType.TRACK})
-CONF_TARGET_DEVICE: Final = "target_device"
-ALL_TUNESHINES: Final = "all"
+SUPPORTED_FEATURES: Final[set[ProviderFeature]] = {ProviderFeature.SCROBBLE}
+SUPPORTED_MEDIA_TYPES: Final[frozenset[MediaType]] = frozenset({MediaType.TRACK})
+CONF_TARGET_DEVICE: Final[str] = "target_device"
+ALL_TUNESHINES: Final[str] = "all"
 
 # Seconds to wait before clearing a stopped display, so a quick track change
 # transitions smoothly instead of flashing blank between artwork updates.
-CLEAR_BUFFER_SECONDS: Final = 2.0
+CLEAR_BUFFER_SECONDS: Final[float] = 2.0
 
 
 def _clear_task_id(hardware_id: str) -> str:
@@ -46,13 +47,10 @@ def _base_url_from_service(info: AsyncServiceInfo) -> str:
     """Build the local HTTP URL from a resolved Tuneshine mDNS service."""
     host = info.server.rstrip(".") if info.server else ""
     if not host:
-        addresses = info.parsed_addresses()
-        if not addresses:
+        if not (addresses := get_ip_addresses_from_zeroconf(info)):
             raise TuneshineApiError("mDNS service has no hostname or IP address")
         host = addresses[0]
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    return f"http://{host}:{info.port or 80}"
+    return f"http://{format_ip_for_url(host)}:{info.port or 80}"
 
 
 async def setup(
@@ -119,24 +117,12 @@ class TuneshineScrobbleProvider(PluginProvider):
         self, name: str, state_change: ServiceStateChange, info: AsyncServiceInfo | None
     ) -> None:
         """Add, refresh, or remove a Tuneshine discovered through mDNS."""
-        if state_change == ServiceStateChange.Removed:
+        if state_change == ServiceStateChange.Removed or info is None:
+            # a device went away: drop it and any pending clear for it
             hardware_id = self._service_device_ids.pop(name, None)
             if hardware_id is not None:
                 if self._handler is not None:
                     self._handler.cancel_clear(hardware_id)
-                device = self._devices.pop(hardware_id, None)
-                if device is not None:
-                    self.logger.info("Tuneshine %s left the network", device.name)
-            return
-
-        await self.service_update(info, name)
-
-    async def service_update(self, info: AsyncServiceInfo | None, name: str) -> None:
-        """React to mDNS discovery announcements for Tuneshine devices."""
-        if info is None:
-            # a device went away: drop it and any pending clear for it
-            hardware_id = self._service_device_ids.pop(name, None)
-            if hardware_id is not None:
                 device = self._devices.pop(hardware_id, None)
                 if device is not None:
                     self.logger.info("Tuneshine %s left the network", device.name)
@@ -152,8 +138,8 @@ class TuneshineScrobbleProvider(PluginProvider):
         hardware_id = device.hardware_id
         assert hardware_id is not None
         previous_hardware_id = self._service_device_ids.get(name)
-        existing_device = self._devices.get(hardware_id)
-        if existing_device:
+        if existing_device := self._devices.get(hardware_id):
+            # a re-announcement of a device we know: keep what its display shows
             device.last_uri = existing_device.last_uri
 
         self._devices[hardware_id] = device
@@ -163,6 +149,9 @@ class TuneshineScrobbleProvider(PluginProvider):
             and previous_hardware_id != hardware_id
             and previous_hardware_id not in self._service_device_ids.values()
         ):
+            # the name now belongs to another device: the old one is gone
+            if self._handler is not None:
+                self._handler.cancel_clear(previous_hardware_id)
             self._devices.pop(previous_hardware_id, None)
         self.logger.info("Discovered Tuneshine %s at %s", device.name, device.base_url)
 
@@ -335,7 +324,7 @@ class TuneshineScrobbleHandler:
         device: TuneshineDevice,
         uri: str,
         metadata: dict[str, str],
-        image_data: bytes | None,
+        image_data: bytes,
     ) -> None:
         """Update one device without resending successful updates to other devices."""
         hardware_id = device.hardware_id
@@ -363,7 +352,8 @@ def build_target_device_config_entry(
 ) -> ConfigEntry:
     """Build the single-device selector, retaining a selected device while it is offline."""
     options = [
-        ConfigValueOption(value=ALL_TUNESHINES, title="All discovered Tuneshines"),
+        # the label of this fixed option resolves from strings.json
+        ConfigValueOption(ALL_TUNESHINES),
         *(
             ConfigValueOption(
                 value=hardware_id,
@@ -387,7 +377,5 @@ def build_target_device_config_entry(
         default_value=ALL_TUNESHINES,
         value=selected_device_id,
         options=options,
-        label="Target device",
-        description="Send now-playing updates to all discovered Tuneshines or a single device.",
         required=False,
     )

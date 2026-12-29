@@ -177,26 +177,6 @@ async def test_update_track_uploads_webp_as_multipart() -> None:
     }
 
 
-async def test_update_track_uses_image_url_if_server_processing_failed() -> None:
-    """A valid image URL keeps the pre-existing device-fetch behavior as a fallback."""
-    received: dict[str, object] = {}
-
-    async def handle_image(request: web.Request) -> web.Response:
-        received["content_type"] = request.content_type
-        received["metadata"] = await request.json()
-        return web.json_response({"status": "ok"})
-
-    app = web.Application()
-    app.router.add_post("/image", handle_image)
-    metadata = {"trackName": "Track", "imageUrl": "https://images.example/cover.webp"}
-
-    async with TestServer(app) as server, ClientSession() as session:
-        device = TuneshineDevice(session, str(server.make_url("/")))
-        await device.update_track(metadata)
-
-    assert received == {"content_type": "application/json", "metadata": metadata}
-
-
 async def test_clear_track_sends_delete_image() -> None:
     """Clearing now playing issues DELETE /image on the device."""
     methods: list[str] = []

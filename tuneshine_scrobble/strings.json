@@ -1,12 +1,15 @@
 {
-  "config_entries": {
-    "target_device": {
-      "label": "Tuneshine device",
-      "description": "Choose one discovered device, or send updates to all discovered devices."
-    }
-  },
   "manifest": {
     "name": "Tuneshine Scrobbler",
     "description": "Sends currently playing tracks to selected Tuneshine devices on your local network."
+  },
+  "config_entries": {
+    "target_device": {
+      "label": "Tuneshine device",
+      "description": "Send now-playing updates to all discovered Tuneshine devices, or to one selected device.",
+      "options": {
+        "all": "All discovered Tuneshines"
+      }
+    }
   }
 }

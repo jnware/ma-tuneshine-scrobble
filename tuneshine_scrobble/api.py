@@ -41,29 +41,22 @@ class TuneshineDevice:
         if isinstance(state.get("name"), str) and state["name"]:
             self.name = state["name"]
 
-    async def update_track(
-        self, metadata: Mapping[str, str], image_data: bytes | None = None
-    ) -> None:
-        """Send a processed image, falling back to the device fetching its image URL."""
+    async def update_track(self, metadata: Mapping[str, str], image_data: bytes) -> None:
+        """Upload the artwork of a track and the metadata that goes with it."""
+        form_data = aiohttp.FormData()
+        form_data.add_field(
+            "image",
+            image_data,
+            filename="artwork.webp",
+            content_type="image/webp",
+        )
+        form_data.add_field(
+            "metadata",
+            json.dumps(metadata),
+            content_type="application/json",
+        )
         async with self._update_lock:
-            if image_data is not None:
-                form_data = aiohttp.FormData()
-                form_data.add_field(
-                    "image",
-                    image_data,
-                    filename="artwork.webp",
-                    content_type="image/webp",
-                )
-                form_data.add_field(
-                    "metadata",
-                    json.dumps(metadata),
-                    content_type="application/json",
-                )
-                result = await self._request_json("POST", "/image", form_data=form_data)
-            elif metadata.get("imageUrl"):
-                result = await self._request_json("POST", "/image", json_body=metadata)
-            else:
-                raise TuneshineApiError("Track update requires image data or an imageUrl")
+            result = await self._request_json("POST", "/image", form_data=form_data)
         if result.get("status") != "ok":
             raise TuneshineApiError("POST /image did not return status 'ok'")
 
@@ -79,7 +72,6 @@ class TuneshineDevice:
         method: str,
         path: str,
         *,
-        json_body: Mapping[str, str] | None = None,
         form_data: aiohttp.FormData | None = None,
     ) -> dict[str, Any]:
         """Make a bounded JSON request and report malformed or failed responses."""
@@ -87,7 +79,6 @@ class TuneshineDevice:
             async with self._session.request(
                 method,
                 f"{self.base_url}{path}",
-                json=json_body,
                 data=form_data,
                 timeout=REQUEST_TIMEOUT,
             ) as response:

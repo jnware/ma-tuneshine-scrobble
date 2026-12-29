@@ -123,7 +123,12 @@ async def test_update_track_uploads_webp_as_multipart() -> None:
         image = form["image"]
         received["image"] = image.file.read()  # type: ignore[union-attr]
         received["filename"] = image.filename  # type: ignore[union-attr]
-        received["metadata"] = form["metadata"]
+        raw_metadata = form["metadata"]
+        received["metadata"] = (
+            raw_metadata.decode("utf-8")
+            if isinstance(raw_metadata, (bytes, bytearray))
+            else raw_metadata
+        )
         return web.json_response({"status": "ok"})
 
     app = web.Application()

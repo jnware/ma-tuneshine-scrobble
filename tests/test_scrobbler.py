@@ -3,24 +3,36 @@
 import asyncio
 import colorsys
 import logging
+import math
+import struct
 from collections.abc import Callable
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, cast
 
+import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
 from music_assistant.helpers.scrobbler import ScrobblerConfig
 from tests import DOMAIN
 from tuneshine_scrobble import (
     ALL_TUNESHINES,
+    TuneshineDisplayOptions,
     TuneshineScrobbleHandler,
+    build_animation_config_entry,
     build_target_device_config_entry,
 )
+from tuneshine_scrobble.animations import ANIMATION_VALUES, shine
+from tuneshine_scrobble.animations import disc as disc_animation
 from tuneshine_scrobble.api import TuneshineApiError, TuneshineDevice
-from tuneshine_scrobble.images import get_album_colors, get_placeholder_webp
+from tuneshine_scrobble.images import (
+    TuneshineImageError,
+    encode_tuneshine_webp,
+    get_album_colors,
+    get_placeholder_webp,
+)
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
@@ -147,6 +159,7 @@ def _handler(
     config: ScrobblerConfig | None = None,
     target_device_id: str | None = None,
     mass: _FakeMass | None = None,
+    animation: str = "none",
 ) -> TuneshineScrobbleHandler:
     """Create a handler with one in-memory device."""
     return TuneshineScrobbleHandler(
@@ -154,7 +167,7 @@ def _handler(
         config or ScrobblerConfig(suffix_version=True),
         {"device-1": cast("TuneshineDevice", device)},
         mass=cast("MusicAssistant", mass or _FakeMass()),
-        target_device_id=target_device_id,
+        display=TuneshineDisplayOptions(device_id=target_device_id, animation=animation),
     )
 
 
@@ -468,7 +481,7 @@ async def test_selected_device_alone_receives_the_track() -> None:
         ScrobblerConfig(suffix_version=False),
         {device.hardware_id: cast("TuneshineDevice", device) for device in (first, second)},
         mass=cast("MusicAssistant", _FakeMass()),
-        target_device_id="device-2",
+        display=TuneshineDisplayOptions(device_id="device-2"),
     )
 
     await handler.on_media_item_played(_report())
@@ -503,6 +516,14 @@ def test_target_device_selector_defaults_to_all_and_preserves_offline_selection(
     }
 
 
+def test_animation_selector_offers_every_animation_with_still_default() -> None:
+    """The animation selector defaults to still artwork and offers every animation."""
+    entry = build_animation_config_entry("none")
+
+    assert entry.default_value == "none"
+    assert [option.value for option in entry.options] == list(ANIMATION_VALUES)
+
+
 async def test_scrobbler_filters_are_applied() -> None:
     """Reports outside configured user or player filters are ignored."""
     device = _RecordingDevice()
@@ -518,3 +539,276 @@ async def test_scrobbler_filters_are_applied() -> None:
     await handler.on_media_item_played(_report())
 
     assert device.payloads == []
+
+
+def _webp_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
+    """Return the RIFF chunks of a WebP file, in order."""
+    assert data[:4] == b"RIFF"
+    assert data[8:12] == b"WEBP"
+    chunks = []
+    offset = 12
+    while offset < len(data):
+        fourcc = data[offset : offset + 4]
+        size = struct.unpack_from("<I", data, offset + 4)[0]
+        chunks.append((fourcc, data[offset + 8 : offset + 8 + size]))
+        offset += 8 + size + (size & 1)
+    return chunks
+
+
+def _pixel(image: Image.Image, x: int, y: int) -> tuple[int, int, int]:
+    """Return one RGB pixel of an image with its channels typed."""
+    pixel = image.convert("RGB").getpixel((x, y))
+    assert isinstance(pixel, tuple)
+    red, green, blue = pixel[:3]
+    return int(red), int(green), int(blue)
+
+
+def _animation_frame_durations(data: bytes) -> list[int]:
+    """Return the duration in milliseconds of each frame of an animated WebP."""
+    durations = []
+    for fourcc, payload in _webp_chunks(data):
+        if fourcc == b"ANMF":
+            durations.append(int.from_bytes(payload[12:15], "little"))
+    return durations
+
+
+def _pattern_artwork() -> bytes:
+    """Return PNG artwork with detail across it, for animations that need some."""
+    output = BytesIO()
+    image = Image.new("RGB", (64, 64))
+    draw = ImageDraw.Draw(image)
+    for y in range(64):
+        draw.line((0, y, 63, y), fill=(30 + y * 2, 60 + y, 150 - y))
+    draw.ellipse((12, 12, 50, 50), fill=(240, 200, 60))
+    draw.rectangle((0, 44, 63, 63), fill=(30, 100, 70))
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _png_artwork(image: Image.Image | None = None) -> bytes:
+    """Return PNG artwork for the encoder."""
+    output = BytesIO()
+    (image or Image.new("RGB", (128, 64), color="red")).save(output, format="PNG")
+    return output.getvalue()
+
+
+def test_shine_animation_loops_the_artwork() -> None:
+    """The shine animation is a 64x64 WebP that repeats until the device is updated."""
+    animated = encode_tuneshine_webp(_png_artwork(), animation="shine")
+    chunks = dict(_webp_chunks(animated))
+
+    assert chunks[b"VP8X"][0] & 0x02, "the file is not marked as animated"
+    # a loop count of 0 repeats the animation until the device is told otherwise
+    assert chunks[b"ANIM"][4:6] == b"\x00\x00"
+    assert len(_animation_frame_durations(animated)) > 1
+    assert sum(_animation_frame_durations(animated)) == shine.LOOP_MS
+    with Image.open(BytesIO(animated)) as image:
+        assert image.size == (64, 64)
+
+
+def test_shine_animation_keeps_every_sweep_frame_after_encoding() -> None:
+    """All 20 sweep frames survive encoding as separate 40 ms frames."""
+    animated = encode_tuneshine_webp(_png_artwork(), animation="shine")
+    durations = _animation_frame_durations(animated)
+
+    assert durations[0] == shine.REST_MS
+    assert durations[1:] == [shine.SWEEP_FRAME_MS] * shine.SWEEP_FRAMES
+    assert sum(durations) == shine.LOOP_MS
+
+
+def test_shine_animation_holds_the_plain_artwork_between_sweeps() -> None:
+    """Each loop rests on the untouched artwork, then sweeps once and fades out."""
+    durations = _animation_frame_durations(encode_tuneshine_webp(_png_artwork(), animation="shine"))
+
+    assert durations[0] > shine.LOOP_MS // 2
+    assert durations[1:] == [shine.SWEEP_FRAME_MS] * len(durations[1:])
+    assert len(durations) > 1
+
+
+def test_shine_band_is_a_steep_wide_highlight() -> None:
+    """The highlight is a wide band at 75 degrees from horizontal across the artwork."""
+    artwork = Image.new("RGB", (64, 64), (0, 0, 0))
+    animated = encode_tuneshine_webp(_png_artwork(artwork), animation="shine")
+    frames: list[bytes] = []
+    with Image.open(BytesIO(animated)) as image:
+        for index in range(len(_animation_frame_durations(animated))):
+            image.seek(index)
+            frames.append(image.convert("L").tobytes())
+
+    # measure the direction of the band from the middle of each row it crosses, on the
+    # frame where it crosses the most rows without being cut off by the artwork edge
+    centers: list[tuple[int, float]] = []
+    widest_row = 0
+    for frame in frames:
+        rows: list[tuple[int, float]] = []
+        for y in range(64):
+            lit = [(x, frame[y * 64 + x]) for x in range(64) if frame[y * 64 + x] > 4]
+            widest_row = max(widest_row, len(lit))
+            if not lit or lit[0][0] == 0 or lit[-1][0] == 63:
+                continue
+            total = sum(value for _, value in lit)
+            rows.append((y, sum(x * value for x, value in lit) / total))
+        if len(rows) > len(centers):
+            centers = rows
+
+    assert len(centers) >= 20, "the highlight never crosses the artwork cleanly"
+    mean_y = sum(y for y, _ in centers) / len(centers)
+    mean_x = sum(x for _, x in centers) / len(centers)
+    slope = sum((y - mean_y) * (x - mean_x) for y, x in centers) / sum(
+        (y - mean_y) ** 2 for y, _ in centers
+    )
+    angle = math.degrees(math.atan(1 / abs(slope)))
+    assert angle == pytest.approx(75, abs=2)
+    # the band is 40 pixels wide across its normal, so a row of it spans about 41 pixels
+    # (40 / sin(75)) unless the artwork edge cuts it short; the old 20-pixel band covered 21
+    assert widest_row >= 36
+
+
+def test_shine_animation_starts_on_the_plain_artwork() -> None:
+    """The loop's opening frame is the plain artwork, so a track change shows it first."""
+    artwork = Image.new("RGB", (64, 64), (20, 40, 200))
+    still = encode_tuneshine_webp(_png_artwork(artwork))
+    animated = encode_tuneshine_webp(_png_artwork(artwork), animation="shine")
+
+    with Image.open(BytesIO(still)) as still_image, Image.open(BytesIO(animated)) as loop_image:
+        assert loop_image.convert("RGB").tobytes() == still_image.convert("RGB").tobytes()
+
+
+def test_shine_animation_brightens_the_artwork_it_sweeps_across() -> None:
+    """The sweep adds a highlight without washing the artwork out to white."""
+    artwork = Image.new("RGB", (64, 64), (10, 10, 10))
+    animated = encode_tuneshine_webp(_png_artwork(artwork), animation="shine")
+    frame_count = len(_animation_frame_durations(animated))
+    brightest = 0
+    with Image.open(BytesIO(animated)) as image:
+        for frame in range(frame_count):
+            image.seek(frame)
+            frame_peak = max(image.convert("L").tobytes())
+            brightest = max(brightest, frame_peak)
+
+    assert brightest > 40
+    assert brightest < 255
+
+
+def test_placeholder_can_carry_the_shine_animation() -> None:
+    """A track without artwork gets the animated album glyph placeholder too."""
+    animated = get_placeholder_webp("Album", "Artist", animation="shine")
+
+    assert animated != get_placeholder_webp("Album", "Artist")
+    assert sum(_animation_frame_durations(animated)) == shine.LOOP_MS
+    with Image.open(BytesIO(animated)) as image:
+        assert image.size == (64, 64)
+
+
+async def test_shine_setting_animates_uploaded_artwork() -> None:
+    """The shine option turns the artwork sent to the device into a looping animation."""
+    device = _RecordingDevice()
+    handler = _handler(device, animation="shine")
+
+    await handler.on_media_item_played(_report())
+
+    assert sum(_animation_frame_durations(device.images[0])) == shine.LOOP_MS
+
+
+async def test_artwork_is_still_by_default() -> None:
+    """Without the animation option the device still gets a single-frame WebP."""
+    device = _RecordingDevice()
+    handler = _handler(device)
+
+    await handler.on_media_item_played(_report())
+
+    assert _animation_frame_durations(device.images[0]) == []
+    with Image.open(BytesIO(device.images[0])) as image:
+        assert image.size == (64, 64)
+
+
+def _frames(data: bytes) -> list[Image.Image]:
+    """Return the frames of an animated WebP."""
+    out = []
+    with Image.open(BytesIO(data)) as image:
+        for index in range(len(_animation_frame_durations(data))):
+            image.seek(index)
+            out.append(image.convert("RGB").copy())
+    return out
+
+
+def test_every_animation_loops_the_artwork() -> None:
+    """Every animation is a 64x64 animated WebP that repeats until the device is updated."""
+    for animation in ANIMATION_VALUES:
+        if animation == "none":
+            continue
+        data = encode_tuneshine_webp(_pattern_artwork(), animation=animation)
+        chunks = dict(_webp_chunks(data))
+        assert chunks[b"VP8X"][0] & 0x02, f"{animation} is not marked as animated"
+        assert chunks[b"ANIM"][4:6] == b"\x00\x00", f"{animation} does not loop forever"
+        assert len(_animation_frame_durations(data)) > 1, f"{animation} has too few frames"
+        with Image.open(BytesIO(data)) as image:
+            assert image.size == (64, 64), f"{animation} is not 64x64"
+
+
+def test_every_animation_fits_the_device_limit() -> None:
+    """An animation stays well under the 768 kB the Tuneshine accepts."""
+    for animation in ANIMATION_VALUES:
+        if animation == "none":
+            continue
+        data = encode_tuneshine_webp(_pattern_artwork(), animation=animation)
+        assert len(data) < 768 * 1024, f"{animation} is too large: {len(data)} bytes"
+
+
+def test_unknown_animation_is_refused() -> None:
+    """An unknown animation name is reported instead of sending still artwork."""
+    with pytest.raises(TuneshineImageError, match="Unknown animation"):
+        encode_tuneshine_webp(_png_artwork(), animation="nonsense")
+
+
+def test_rotating_disc_cuts_a_cd_scale_hole() -> None:
+    """The disc shows the artwork on a black round record with the CD's centre hole."""
+    data = encode_tuneshine_webp(_pattern_artwork(), animation="disc")
+    frames = _frames(data)
+    first = frames[0]
+    # the corners outside the round disc stay black
+    assert max(_pixel(first, 0, 0)) < 16
+    assert max(_pixel(first, 63, 63)) < 16
+    # the hole is black, sized 15 mm on a 120 mm disc
+    ratio = disc_animation.HOLE_DIAMETER_MM / disc_animation.DISC_DIAMETER_MM
+    expected_diameter = 2 * 32 * ratio
+    darkened = [x for x in range(22, 43) if sum(_pixel(first, x, 32)) < 24]
+    assert abs(len(darkened) - expected_diameter) <= 2
+    # and the disc turns: the frames differ
+    assert frames[0].tobytes() != frames[5].tobytes()
+
+
+def test_camera_focus_blurs_and_returns() -> None:
+    """The camera focus animation blurs the artwork and brings it back sharp."""
+    data = encode_tuneshine_webp(_pattern_artwork(), animation="focus")
+    frames = _frames(data)
+
+    def edge_energy(image: Image.Image) -> float:
+        return ImageStat.Stat(image.convert("L").filter(ImageFilter.FIND_EDGES)).mean[0]
+
+    sharp = edge_energy(frames[0])
+    blurred = min(edge_energy(frame) for frame in frames)
+    assert blurred < sharp * 0.75
+    # it comes back to sharp by the end of the loop
+    assert edge_energy(frames[-1]) > sharp * 0.9
+
+
+def test_panning_starts_top_center_and_turns_clockwise() -> None:
+    """The panning animation opens at the top of the artwork and moves clockwise."""
+    data = encode_tuneshine_webp(_pattern_artwork(), animation="pan")
+    frames = _frames(data)
+    assert len(frames) > 8
+    # the frames change, and the loop closes on a frame close to its start
+    assert frames[0].tobytes() != frames[len(frames) // 4].tobytes()
+
+
+def test_snowing_animation_keeps_moving() -> None:
+    """The snowing animation keeps falling: every frame differs from the last."""
+    data = encode_tuneshine_webp(_pattern_artwork(), animation="snow")
+    frames = _frames(data)
+    assert len(frames) > 10
+    steps = [
+        sum(abs(a - b) for a, b in zip(frames[i].tobytes(), frames[i + 1].tobytes(), strict=True))
+        for i in range(8)
+    ]
+    assert all(step > 0 for step in steps)

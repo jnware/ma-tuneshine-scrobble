@@ -29,6 +29,8 @@ Once installed, add it as a music source under **Settings > Music sources**.
 - Honors the shared Music Assistant user and player filters (who and which players are sent to).
 - Each plugin instance targets one discovered Tuneshine, or all discovered Tuneshine devices (the
   default).
+- Optionally adds a looping animation to the artwork or placeholder. See
+  [Artwork animations](#artwork-animations).
 
 When a track has no artwork, the plugin draws the UI's `lucide-disc-3` album icon instead. Its
 saturated foreground and background colors are distinct and deterministic from the normalized album
@@ -53,6 +55,41 @@ devices. Select **All discovered Tuneshines** to send to whatever is currently o
 
 Each plugin instance can be configured separately, so different instances can target different
 devices or apply different user and player filters.
+
+## Artwork animations
+
+Tuneshine firmware 2.3.0 and later plays an uploaded animated WebP on its own, looping it for as
+long as the image stays on the display. The plugin can therefore animate the artwork it uploads
+without sending anything more often than it does for still artwork.
+
+Pick an animation under **Artwork animation** in the plugin's settings. Most loop for about ten
+seconds:
+
+- **None (still artwork)**: the default, a single 64x64 WebP frame.
+- **Shine sweep**: a wide soft white band with a brighter core at about 75 degrees from horizontal
+  sweeps across the artwork in 20 frames over 0.8 seconds, then rests for about nine seconds
+  before sweeping again (10 s loop).
+- **Rotating disc**: the artwork is cropped to a disc on black and turns once like a record on a
+  player, in 100 frames so the turn stays smooth, with the CD's centre hole cut out (15 mm on a
+  120 mm disc) (10 s loop).
+- **Camera focus**: the artwork stays sharp for nine seconds, then the lens hunts for focus for
+  three seconds: the view blurs while zooming in about 6 % and then comes back sharp, like a
+  camera lens moving to find the subject (12 s loop).
+- **Slow pan**: the artwork is zoomed in 1.7x and the view drifts once around it clockwise from the
+  top, so the cover fills the frame and its middle stays in view (10 s loop).
+- **Snowfall**: small soft flakes fall across the artwork, forever (10 s loop).
+
+The animation is baked into the uploaded image, so every track gets the same effect and the
+animation starts over on each track change. An animated WebP is larger than a still one (from about
+10 kB for the shine sweep to about 100 kB for the snowfall, depending on the artwork) but well
+under the device's 768 kB limit, and the device needs no further requests to keep it playing. The
+album-placeholder glyph that is drawn for tracks without artwork gets the same animation.
+
+Animated WebP images must be exactly 64x64 or the device shows only the first frame, which is why
+the plugin always encodes the animation at that size.
+
+A Tuneshine that cannot play an animated WebP shows the first frame, which is the plain artwork, so
+the display keeps its artwork either way.
 
 ## Requirements
 
@@ -80,6 +117,15 @@ scripts/run.sh   # start a dev server that loads the plugin from this checkout
 `scripts/run.sh` starts a server that loads the provider folder from this checkout and keeps its
 data and library in `.data`; delete that folder to start over. Restart the server after changing
 plugin code, which is loaded at startup.
+
+The artwork animations can be rendered locally as previews without a device:
+
+```sh
+uv run python scripts/make_animation_previews.py
+```
+
+It writes the encoded animation, a 4x slowed copy, a labelled frame sheet and a GIF for every
+animation of two sample artworks into `previews/`.
 
 The tests do not require a physical Tuneshine device. The CI runs the same checks locally:
 

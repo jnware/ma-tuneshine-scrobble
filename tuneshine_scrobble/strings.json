@@ -10,6 +10,18 @@
       "options": {
         "all": "All discovered Tuneshines"
       }
+    },
+    "artwork_animation": {
+      "label": "Artwork animation",
+      "description": "Add a looping animation to the artwork and placeholder sent to the Tuneshine. The device plays the animation on its own, so no extra updates are sent.",
+      "options": {
+        "none": "None (still artwork)",
+        "shine": "Shine sweep",
+        "disc": "Rotating disc",
+        "focus": "Camera focus",
+        "pan": "Slow pan",
+        "snow": "Snowfall"
+      }
     }
   }
 }

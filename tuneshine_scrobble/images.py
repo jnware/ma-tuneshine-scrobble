@@ -9,6 +9,8 @@ from io import BytesIO
 
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
+from .animations import ANIMATION_NONE, ANIMATIONS
+
 TUNESHINE_IMAGE_SIZE = (64, 64)
 _MIN_CONTRAST_RATIO = 2.5
 _MIN_COLOR_LUMINANCE = 0.20
@@ -17,6 +19,8 @@ _ALBUM_ICON_SCALE = 2.2
 _MIN_COLOR_LIGHTNESS = 25
 _MAX_COLOR_LIGHTNESS = 80
 _FOREGROUND_HUE_OFFSETS = tuple(0.28 + index * 0.04 for index in range(12))
+_STILL_ENCODE_METHOD = 6
+_ANIMATION_ENCODE_METHOD = 4
 RGBColor = tuple[int, int, int]
 
 
@@ -24,8 +28,15 @@ class TuneshineImageError(ValueError):
     """Image data could not be prepared for Tuneshine."""
 
 
-def encode_tuneshine_webp(image_data: bytes) -> bytes:
-    """Crop artwork to a square and encode it as a 64-pixel WebP."""
+def encode_tuneshine_webp(image_data: bytes, *, animation: str = ANIMATION_NONE) -> bytes:
+    """
+    Crop artwork to a square and encode it as a 64-pixel WebP.
+
+    :param image_data: The artwork to encode, in any format Pillow can read.
+    :param animation: The animation to add to the artwork, or ``none`` for a still image.
+        The Tuneshine plays an uploaded animated WebP by itself, so the loop needs no
+        further updates.
+    """
     try:
         with Image.open(BytesIO(image_data)) as source:
             image = ImageOps.fit(
@@ -33,10 +44,36 @@ def encode_tuneshine_webp(image_data: bytes) -> bytes:
                 TUNESHINE_IMAGE_SIZE,
                 method=Image.Resampling.LANCZOS,
             )
-            output = BytesIO()
-            image.save(output, format="WEBP", quality=90, method=6)
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as err:
         raise TuneshineImageError("Artwork could not be converted to WebP") from err
+    return _encode_image(image, animation=animation, message="Artwork could not be converted")
+
+
+def _encode_image(image: Image.Image, *, animation: str, message: str) -> bytes:
+    """Encode a 64x64 artwork image as a still WebP or as an animation with the artwork."""
+    build = ANIMATIONS.get(animation) if animation != ANIMATION_NONE else None
+    if animation != ANIMATION_NONE and build is None:
+        raise TuneshineImageError(f"Unknown animation: {animation}")
+    output = BytesIO()
+    try:
+        if build is None:
+            image.save(output, format="WEBP", quality=90, method=_STILL_ENCODE_METHOD)
+        else:
+            frames, durations = build(image)
+            # the animation owns every frame of the loop: its first frame is saved as the
+            # image and the rest are appended to it
+            frames[0].save(
+                output,
+                format="WEBP",
+                save_all=True,
+                append_images=frames[1:],
+                duration=durations,
+                loop=0,
+                quality=90,
+                method=_ANIMATION_ENCODE_METHOD,
+            )
+    except (OSError, ValueError) as err:
+        raise TuneshineImageError(message) from err
     return output.getvalue()
 
 
@@ -109,7 +146,9 @@ def _bright_color_candidates(hue: float, saturation: float) -> list[tuple[RGBCol
 
 
 @lru_cache(maxsize=256)
-def get_placeholder_webp(album: str | None, artist: str | None) -> bytes:
+def get_placeholder_webp(
+    album: str | None, artist: str | None, *, animation: str = ANIMATION_NONE
+) -> bytes:
     """Draw the UI's Lucide Disc3 placeholder over deterministic album colors."""
     background, foreground = get_album_colors(album, artist)
     size = TUNESHINE_IMAGE_SIZE[0] * _UPSCALE
@@ -157,12 +196,9 @@ def get_placeholder_webp(album: str | None, artist: str | None) -> bytes:
     )
 
     image = image.resize(TUNESHINE_IMAGE_SIZE, Image.Resampling.LANCZOS)
-    output = BytesIO()
-    try:
-        image.save(output, format="WEBP", quality=90, method=6)
-    except (OSError, ValueError) as err:
-        raise TuneshineImageError("Album placeholder could not be encoded") from err
-    return output.getvalue()
+    return _encode_image(
+        image, animation=animation, message="Album placeholder could not be encoded"
+    )
 
 
 def _hls_to_rgb(hue: float, lightness: float, saturation: float) -> RGBColor:

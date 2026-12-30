@@ -8,3 +8,5 @@ __pycache__/
 # the data of the server that `scripts/run.sh` starts
 .data/
 .DS_Store
+# generated animation previews, see scripts/make_animation_previews.py
+previews/

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, override
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
@@ -16,6 +17,7 @@ from music_assistant.helpers.scrobbler import ScrobblerConfig
 from music_assistant.helpers.util import format_ip_for_url, get_ip_addresses_from_zeroconf
 from music_assistant.models.plugin import PluginProvider
 
+from .animations import ANIMATION_NONE, ANIMATION_VALUES
 from .api import TuneshineApiError, TuneshineDevice
 from .images import TuneshineImageError, encode_tuneshine_webp, get_placeholder_webp
 
@@ -31,6 +33,7 @@ if TYPE_CHECKING:
 SUPPORTED_FEATURES: Final[set[ProviderFeature]] = {ProviderFeature.SCROBBLE}
 SUPPORTED_MEDIA_TYPES: Final[frozenset[MediaType]] = frozenset({MediaType.TRACK})
 CONF_TARGET_DEVICE: Final[str] = "target_device"
+CONF_ARTWORK_ANIMATION: Final[str] = "artwork_animation"
 ALL_TUNESHINES: Final[str] = "all"
 
 # Seconds to wait before clearing a stopped display, so a quick track change
@@ -85,9 +88,13 @@ class TuneshineScrobbleProvider(PluginProvider):
         selected_device_id = self.get_config_value(
             CONF_TARGET_DEVICE, ALL_TUNESHINES, return_type=str
         )
+        selected_animation = self.get_config_value(
+            CONF_ARTWORK_ANIMATION, ANIMATION_NONE, return_type=str
+        )
         return (
             *(await ScrobblerConfig.get_shared_config_entries(self.mass, None)),
             build_target_device_config_entry(self._devices, selected_device_id),
+            build_animation_config_entry(selected_animation),
         )
 
     async def loaded_in_mass(self) -> None:
@@ -101,7 +108,12 @@ class TuneshineScrobbleProvider(PluginProvider):
             ScrobblerConfig.create_from_config(self.config),
             self._devices,
             mass=self.mass,
-            target_device_id=(None if selected_device_id == ALL_TUNESHINES else selected_device_id),
+            display=TuneshineDisplayOptions(
+                device_id=(None if selected_device_id == ALL_TUNESHINES else selected_device_id),
+                animation=self.get_config_value(
+                    CONF_ARTWORK_ANIMATION, ANIMATION_NONE, return_type=str
+                ),
+            ),
         )
 
     @override
@@ -177,14 +189,14 @@ class TuneshineScrobbleHandler:
         devices: dict[str, TuneshineDevice],
         *,
         mass: MusicAssistant,
-        target_device_id: str | None = None,
+        display: TuneshineDisplayOptions | None = None,
     ) -> None:
         """Initialize."""
         self.logger = logger
         self.config = config
         self.devices = devices
         self.mass = mass
-        self.target_device_id = target_device_id
+        self.display = display or TuneshineDisplayOptions()
         self._in_flight: set[tuple[str, str]] = set()
         self._missing_target_logged = False
 
@@ -231,15 +243,15 @@ class TuneshineScrobbleHandler:
 
     def _resolve_target_devices(self) -> list[TuneshineDevice]:
         """Return the devices that should receive updates."""
-        if self.target_device_id is None:
+        if self.display.device_id is None:
             return list(self.devices.values())
-        if (device := self.devices.get(self.target_device_id)) is not None:
+        if (device := self.devices.get(self.display.device_id)) is not None:
             self._missing_target_logged = False
             return [device]
         if not self._missing_target_logged:
             self.logger.warning(
                 "Selected Tuneshine %s is not discovered; not updating other devices",
-                self.target_device_id,
+                self.display.device_id,
             )
             self._missing_target_logged = True
         return []
@@ -337,14 +349,26 @@ class TuneshineScrobbleHandler:
                     image_format="PNG",
                 )
                 if isinstance(thumbnail, bytes):
-                    return await asyncio.to_thread(encode_tuneshine_webp, thumbnail), True
+                    return (
+                        await asyncio.to_thread(
+                            encode_tuneshine_webp,
+                            thumbnail,
+                            animation=self.display.animation,
+                        ),
+                        True,
+                    )
                 self.logger.warning(
                     "Unable to process artwork for %s: Music Assistant returned non-binary artwork",
                     report.uri,
                 )
             except (MediaNotFoundError, TuneshineImageError) as err:
                 self.logger.warning("Unable to process artwork for %s: %s", report.uri, err)
-        placeholder = await asyncio.to_thread(get_placeholder_webp, report.album, report.artist)
+        placeholder = await asyncio.to_thread(
+            get_placeholder_webp,
+            report.album,
+            report.artist,
+            animation=self.display.animation,
+        )
         return placeholder, False
 
     def _track_metadata(
@@ -406,6 +430,14 @@ class TuneshineScrobbleHandler:
             self._in_flight.discard(request_key)
 
 
+@dataclass(frozen=True, slots=True)
+class TuneshineDisplayOptions:
+    """How now-playing updates reach Tuneshine devices."""
+
+    device_id: str | None = None
+    animation: str = ANIMATION_NONE
+
+
 def build_target_device_config_entry(
     devices: Mapping[str, TuneshineDevice], selected_device_id: str
 ) -> ConfigEntry:
@@ -436,5 +468,18 @@ def build_target_device_config_entry(
         default_value=ALL_TUNESHINES,
         value=selected_device_id,
         options=options,
+        required=False,
+    )
+
+
+def build_animation_config_entry(selected_animation: str) -> ConfigEntry:
+    """Build the artwork animation selector."""
+    return ConfigEntry(
+        key=CONF_ARTWORK_ANIMATION,
+        type=ConfigEntryType.STRING,
+        default_value=ANIMATION_NONE,
+        value=selected_animation,
+        # the labels of these fixed options resolve from strings.json
+        options=[ConfigValueOption(value) for value in ANIMATION_VALUES],
         required=False,
     )

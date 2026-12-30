@@ -15,7 +15,8 @@ Once installed, add it as a music source under **Settings > Music sources**.
 
 ## What it does
 
-- Discovers Tuneshine devices on the local network through `_tuneshine._tcp.local.` mDNS.
+- Discovers Tuneshine devices on the local network through `_tuneshine._tcp.local.` mDNS, or
+  connects to addresses given by hand. See [Finding devices](#finding-devices).
 - Validates each device's `/openapi.json` and `/state` before adding it as a target.
 - On track start, crops and encodes the artwork as a 64x64 WebP with Music Assistant's thumbnail
   cache, and uploads the image bytes with the track metadata to `POST /image`.
@@ -55,6 +56,31 @@ devices. Select **All discovered Tuneshines** to send to whatever is currently o
 
 Each plugin instance can be configured separately, so different instances can target different
 devices or apply different user and player filters.
+
+## Finding devices
+
+Devices are found through mDNS by default. A Tuneshine that mDNS cannot see, or a network that has
+multicast switched off, can be addressed directly with **Manual device addresses** in the
+plugin's settings, under the advanced options:
+
+- an IP address, such as `192.168.1.50`;
+- a hostname, such as `tuneshine-abcd.local` (the last four digits of the hardware ID, as the
+  Tuneshine app shows it);
+- a full URL, such as `http://192.168.1.50:8080`.
+
+An address without a port uses the port Tuneshine serves its API on. Addresses added here replace
+mDNS discovery for the instance: a device configured by hand is neither added, moved nor dropped
+by what the network announces.
+
+A device that is not there yet is tried again every 20 seconds, so a Tuneshine that is switched on
+later, or that was not ready when the plugin loaded, is picked up without another reload. The same
+check runs for mDNS: a device the network knows about but that did not answer when the plugin
+loaded is tried again, instead of waiting for its mDNS record to expire.
+
+A display is updated once per track. A device that is momentarily busy - it answers HTTP 408 or
+closes the connection while it decodes an image - is asked again, twice, with a growing pause
+before the update is given up on for that track. A device that mDNS reports gone but that still
+answers when asked directly is kept: a lost mDNS record does not take a working display away.
 
 ## Artwork animations
 

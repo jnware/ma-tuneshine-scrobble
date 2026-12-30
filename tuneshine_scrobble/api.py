@@ -4,17 +4,41 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 import aiohttp
 
-REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
+# A device that is busy decoding an image, or that woke up from Wi-Fi power save, can take a
+# few seconds before it answers: the connect-and-identify requests need less patience than an
+# image upload, which the device may have to decode first.
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=5)
+UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=30, sock_connect=5)
+
+# The device runs a small embedded web server with a single worker task: it answers one
+# connection at a time and gives up on a request it cannot start, or finish, in time with
+# HTTP 408 ("Server closed this connection"). A short backoff lets the device catch up before
+# the next attempt, instead of piling another request onto it.
+RETRY_DELAYS: tuple[float, ...] = (1.0, 3.0)
+
+# HTTP statuses the device answers when it is momentarily unable to take the request.
+RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
 _OPENAPI_SCHEMA_PREFIX = "#/components/schemas/"
 
 
 class TuneshineApiError(Exception):
     """A Tuneshine request failed or the device API is incompatible."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        """
+        Initialize the error.
+
+        :param message: What went wrong.
+        :param retryable: Whether asking the device again after a pause can succeed.
+        """
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class TuneshineDevice:
@@ -56,7 +80,9 @@ class TuneshineDevice:
             content_type="application/json",
         )
         async with self._update_lock:
-            result = await self._request_json("POST", "/image", form_data=form_data)
+            result = await self._request_json(
+                "POST", "/image", form_data=form_data, timeout=UPLOAD_TIMEOUT
+            )
         if result.get("status") != "ok":
             raise TuneshineApiError("POST /image did not return status 'ok'")
 
@@ -73,26 +99,93 @@ class TuneshineDevice:
         path: str,
         *,
         form_data: aiohttp.FormData | None = None,
+        timeout: aiohttp.ClientTimeout | None = None,
     ) -> dict[str, Any]:
-        """Make a bounded JSON request and report malformed or failed responses."""
+        """
+        Make a bounded JSON request and report malformed or failed responses.
+
+        A device that is momentarily busy is retried a few times with a growing pause.
+
+        :param method: The HTTP method.
+        :param path: The device path to request.
+        :param form_data: Multipart form data to send as the request body.
+        :param timeout: The timeout of one attempt, the request timeout when not given.
+        """
+        request_timeout = timeout or REQUEST_TIMEOUT
+        return await _with_retries(
+            lambda: self._attempt_json(method, path, form_data=form_data, timeout=request_timeout)
+        )
+
+    async def _attempt_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        form_data: aiohttp.FormData | None,
+        timeout: aiohttp.ClientTimeout,
+    ) -> dict[str, Any]:
+        """Make one JSON request to the device."""
         try:
             async with self._session.request(
                 method,
                 f"{self.base_url}{path}",
                 data=form_data,
-                timeout=REQUEST_TIMEOUT,
+                timeout=timeout,
+                # the device serves one connection at a time, so a pooled connection it may
+                # have let go of between tracks would only be a source of resets: open a
+                # fresh connection per request and let the device close it after answering
+                headers={"Connection": "close"},
             ) as response:
                 if response.status >= 400:
                     body = (await response.text())[:200]
                     raise TuneshineApiError(
-                        f"{method} {path} returned HTTP {response.status}: {body}"
+                        f"{method} {path} returned HTTP {response.status}: {body}",
+                        retryable=response.status in RETRYABLE_STATUSES,
                     )
                 payload = await response.json()
         except (aiohttp.ClientError, TimeoutError, ValueError) as err:
-            raise TuneshineApiError(f"{method} {path} failed: {err}") from err
+            raise TuneshineApiError(
+                f"{method} {path} failed: {_describe(err)}",
+                # a device that timed out or dropped the connection is busy or asleep,
+                # not gone, so asking it again after a pause can well succeed
+                retryable=isinstance(
+                    err, aiohttp.ClientConnectionError | aiohttp.ClientPayloadError | TimeoutError
+                ),
+            ) from err
         if not isinstance(payload, dict):
             raise TuneshineApiError(f"{method} {path} returned a non-object JSON response")
         return payload
+
+
+def _describe(err: BaseException) -> str:
+    """Return a description of a failed request that is never empty."""
+    # a bare TimeoutError has no message at all, which used to log as "failed: "
+    detail = str(err).strip()
+    return f"{type(err).__name__}: {detail}" if detail else type(err).__name__
+
+
+async def _with_retries(
+    attempt: Callable[[], Awaitable[dict[str, Any]]],
+) -> dict[str, Any]:
+    """
+    Run one device request, retrying the failures a busy device answers with.
+
+    :param attempt: A coroutine function that makes one request.
+    """
+    attempts = len(RETRY_DELAYS) + 1
+    for index in range(attempts):
+        try:
+            return await attempt()
+        except TuneshineApiError as err:
+            if not err.retryable or index == attempts - 1:
+                if index:
+                    # the device never got any faster, which is worth seeing in the log
+                    raise TuneshineApiError(
+                        f"{err} (after {index + 1} attempts)", retryable=err.retryable
+                    ) from err
+                raise
+            await asyncio.sleep(RETRY_DELAYS[index])
+    raise AssertionError("not reached")  # pragma: no cover - the loop returns or raises
 
 
 def _validate_metadata_schema(

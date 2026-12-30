@@ -6,7 +6,9 @@ import asyncio
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, override
+from ipaddress import IPv6Address
+from typing import TYPE_CHECKING, Final, cast, override
+from urllib.parse import urlsplit
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, MediaType, ProviderFeature
@@ -40,7 +42,16 @@ SUPPORTED_FEATURES: Final[set[ProviderFeature]] = {ProviderFeature.SCROBBLE}
 SUPPORTED_MEDIA_TYPES: Final[frozenset[MediaType]] = frozenset({MediaType.TRACK})
 CONF_TARGET_DEVICE: Final[str] = "target_device"
 CONF_ARTWORK_ANIMATION: Final[str] = "artwork_animation"
+CONF_MANUAL_ADDRESSES: Final[str] = "manual_addresses"
 ALL_TUNESHINES: Final[str] = "all"
+MDNS_SERVICE_TYPE: Final[str] = "_tuneshine._tcp.local."
+
+# How long one look at a known mDNS service may take while looking for missing devices.
+MDNS_FIND_TIMEOUT: Final[float] = 2.0
+
+# Tuneshine devices listen on the standard HTTP port, so an address given without a port
+# uses this one.
+DEFAULT_DEVICE_PORT: Final[int] = 80
 
 # Seconds to wait before clearing a stopped display, so a quick track change
 # transitions smoothly instead of flashing blank between artwork updates.
@@ -49,6 +60,11 @@ CLEAR_BUFFER_SECONDS: Final[float] = 2.0
 # The most time an unload may spend clearing displays: the server waits for every provider
 # to unload, and a device that no longer answers must not hold the shutdown up.
 CLEAR_ON_UNLOAD_TIMEOUT: Final[float] = 5.0
+
+# How long a device that is configured or on the network but not added yet waits before it is
+# tried again: a device that was switched off or is on another subnet may answer later, and a
+# configured address never announces itself through mDNS.
+REFRESH_SECONDS: Final[float] = 20.0
 
 
 def _as_number(value: ConfigValueType) -> float | None:
@@ -69,14 +85,129 @@ def _clear_task_id(hardware_id: str) -> str:
     return f"tuneshine_clear_{hardware_id}"
 
 
+def _service_key(name: str) -> str:
+    """
+    Return the key of an mDNS service instance name.
+
+    zeroconf hands out the lowercased cache name, while a name a user or a log line carries
+    can hold capitals: both have to end up at the same device.
+
+    :param name: The mDNS service instance name.
+    """
+    return name.lower().rstrip(".")
+
+
+def _service_instance_name(key: str) -> str:
+    """
+    Return the instance name of an mDNS service key, without the service type.
+
+    :param key: The lowercased cache name of the service, as returned by the discovery
+        controller.
+    """
+    return _service_key(key).removesuffix(f".{MDNS_SERVICE_TYPE.rstrip('.')}")
+
+
 def _base_url_from_service(info: AsyncServiceInfo) -> str:
-    """Build the local HTTP URL from a resolved Tuneshine mDNS service."""
-    host = info.server.rstrip(".") if info.server else ""
-    if not host:
-        if not (addresses := get_ip_addresses_from_zeroconf(info)):
-            raise TuneshineApiError("mDNS service has no hostname or IP address")
-        host = addresses[0]
-    return f"http://{format_ip_for_url(host)}:{info.port or 80}"
+    """
+    Build the local HTTP URL from a resolved Tuneshine mDNS service.
+
+    An IPv4 address answers sooner than the hostname, whose resolution goes over mDNS and can
+    be done twice over when the resolver is in a hurry.
+
+    :param info: The resolved mDNS service of a device.
+    """
+    addresses = get_ip_addresses_from_zeroconf(info)
+    if addresses:
+        return _device_base_url(addresses[0], info.port or DEFAULT_DEVICE_PORT)
+    if not (host := info.server.rstrip(".") if info.server else ""):
+        raise TuneshineApiError("mDNS service has no hostname or IP address")
+    return _device_base_url(host, info.port or DEFAULT_DEVICE_PORT)
+
+
+def _device_base_url(host: str, port: int) -> str:
+    """
+    Build the device URL of a host or address and a port.
+
+    :param host: The hostname or IP address of the device.
+    :param port: The port the device serves its API on.
+    """
+    if ":" in host and not host.startswith("["):
+        # an IPv6 address needs its brackets in a URL, and zone ids never reach one
+        try:
+            host = IPv6Address(host.split("%", 1)[0]).compressed
+        except ValueError:
+            host = host.split("%", 1)[0]
+    return f"http://{format_ip_for_url(host)}:{port}"
+
+
+def _parse_manual_address(value: str) -> str:
+    """
+    Return the base URL of a configured address or explain why it cannot be used.
+
+    Accepts what a user copies from the Tuneshine app or a browser: an IP address, an mDNS
+    hostname such as ``tuneshine-abcd.local`` or a full ``http://`` URL, with an optional port.
+
+    :param value: One configured address.
+    :raises TuneshineApiError: The address cannot name a device.
+    """
+    address = value.strip()
+    if not address:
+        raise TuneshineApiError("empty address")
+    if "://" in address:
+        parts = urlsplit(address)
+        if parts.scheme != "http" or parts.path not in ("", "/"):
+            raise TuneshineApiError(
+                f"invalid address {value!r}: use an IP address, a hostname or an http:// URL"
+            )
+        address = parts.netloc
+    host, port = _split_host_and_port(address, value)
+    return _device_base_url(host, port)
+
+
+def _split_host_and_port(address: str, original: str) -> tuple[str, int]:
+    """
+    Split a host or IP address with an optional port into its parts.
+
+    :param address: The address, without its scheme or path.
+    :param original: The address as the user wrote it, for the error message.
+    :raises TuneshineApiError: The address names no host, or has an unusable port.
+    """
+    if not address.startswith("["):
+        try:
+            # an IPv6 address carries colons of its own, which are no host:port separator
+            IPv6Address(address.split("%", 1)[0])
+        except ValueError:
+            pass
+        else:
+            return address, DEFAULT_DEVICE_PORT
+    parts = urlsplit(f"http://{address}")
+    try:
+        port = parts.port or DEFAULT_DEVICE_PORT
+    except ValueError as err:
+        raise TuneshineApiError(f"invalid port in {original!r}") from err
+    if not parts.hostname:
+        raise TuneshineApiError(
+            f"invalid address {original!r}: use an IP address, a hostname or an http:// URL"
+        )
+    return parts.hostname, port
+
+
+def _validate_manual_addresses(value: ConfigValueType) -> bool:
+    """
+    Return whether every configured address can name a device.
+
+    :param value: The configured list of addresses.
+    """
+    if not isinstance(value, list):
+        return False
+    for address in value:
+        if not isinstance(address, str):
+            return False
+        try:
+            _parse_manual_address(address)
+        except TuneshineApiError:
+            return False
+    return True
 
 
 async def setup(
@@ -100,7 +231,32 @@ class TuneshineScrobbleProvider(PluginProvider):
         super().__init__(mass, manifest, config, supported_features)
         self._devices: dict[str, TuneshineDevice] = {}
         self._service_device_ids: dict[str, str] = {}
+        self._connected_addresses: set[str] = set()
+        self._failed_addresses: set[str] = set()
         self._handler: TuneshineScrobbleHandler | None = None
+
+    @property
+    def _refresh_task_id(self) -> str:
+        """Return the task id of the periodic device refresh."""
+        return f"tuneshine_refresh_{self.instance_id}"
+
+    @property
+    def _manual_addresses(self) -> list[str]:
+        """Return the base URLs of the addresses configured by hand, in configured order."""
+        configured = cast(
+            "list[str] | None",
+            self.get_config_value(CONF_MANUAL_ADDRESSES, [], return_type=list),
+        )
+        addresses: list[str] = []
+        for value in configured or []:
+            try:
+                base_url = _parse_manual_address(value)
+            except TuneshineApiError as err:
+                self.logger.warning("Ignoring configured Tuneshine address: %s", err)
+                continue
+            if base_url not in addresses:
+                addresses.append(base_url)
+        return addresses
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return the target device choice and shared scrobbler filters."""
@@ -110,11 +266,16 @@ class TuneshineScrobbleProvider(PluginProvider):
         selected_animation = self.get_config_value(
             CONF_ARTWORK_ANIMATION, ANIMATION_NONE, return_type=str
         )
+        selected_addresses = cast(
+            "list[str] | None",
+            self.get_config_value(CONF_MANUAL_ADDRESSES, [], return_type=list),
+        )
         return (
             *(await ScrobblerConfig.get_shared_config_entries(self.mass, None)),
             build_target_device_config_entry(self._devices, selected_device_id),
             build_animation_config_entry(selected_animation),
             *build_animation_parameter_entries(self._tuned_parameters()),
+            build_manual_addresses_config_entry(selected_addresses or []),
         )
 
     def _tuned_parameters(self) -> dict[str, float]:
@@ -146,6 +307,11 @@ class TuneshineScrobbleProvider(PluginProvider):
                 tuned=tuple(sorted(self._tuned_parameters().items())),
             ),
         )
+        # The server replays the mDNS services it already knows when a provider loads, but a
+        # device that did not answer that one replay is not offered again until its mDNS record
+        # expires, which can take the better part of an hour. Check back on our own, so a
+        # device is there again within seconds of a reload even when that first attempt fails.
+        self.mass.call_later(0, self._refresh_devices, task_id=self._refresh_task_id)
 
     @override
     async def unload(self, is_removed: bool = False) -> None:
@@ -157,6 +323,8 @@ class TuneshineScrobbleProvider(PluginProvider):
 
         :param is_removed: True when the provider is removed from the configuration.
         """
+        self.mass.cancel_timer(self._refresh_task_id)
+        self.mass.cancel_task(self._refresh_task_id)
         if self._handler is not None:
             await self._handler.clear_displays()
             self._handler = None
@@ -167,47 +335,143 @@ class TuneshineScrobbleProvider(PluginProvider):
         if self._handler is not None:
             await self._handler.on_media_item_played(report)
 
+    async def confirm_mdns_service_removed(self, name: str) -> bool:
+        """
+        Return whether a Tuneshine that mDNS reported gone is really gone.
+
+        A device whose records ran out without a refresh still answers when asked directly,
+        which happens when multicast is lost or the device restarted its network. Dropping it
+        then stops the display from updating long after the device is back.
+
+        :param name: The service instance name.
+        """
+        device = self._device_for_service(name)
+        if device is None or not (address := urlsplit(device.base_url).hostname):
+            return True
+        if not await self.mass.discovery.async_confirm_mdns_service(
+            MDNS_SERVICE_TYPE, name, address
+        ):
+            return True
+        self.logger.debug("Tuneshine %s still answers on mDNS, keeping it", device.name)
+        return False
+
     async def on_mdns_service_state_change(
         self, name: str, state_change: ServiceStateChange, info: AsyncServiceInfo | None
     ) -> None:
         """Add, refresh, or remove a Tuneshine discovered through mDNS."""
+        if self._manual_addresses:
+            # configured addresses replace mDNS: a device configured by hand is not added,
+            # moved or dropped by what the network announces
+            return
+        key = _service_key(name)
         if state_change == ServiceStateChange.Removed or info is None:
             # a device went away: drop it and any pending clear for it
-            hardware_id = self._service_device_ids.pop(name, None)
-            if hardware_id is not None:
-                if self._handler is not None:
-                    self._handler.cancel_clear(hardware_id)
-                device = self._devices.pop(hardware_id, None)
-                if device is not None:
-                    self.logger.info("Tuneshine %s left the network", device.name)
+            if (hardware_id := self._service_device_ids.pop(key, None)) is not None:
+                self._drop_device(hardware_id)
             return
 
         try:
-            device = TuneshineDevice(self.mass.http_session, _base_url_from_service(info))
+            base_url = _base_url_from_service(info)
+        except TuneshineApiError as err:
+            self.logger.warning("Unable to use Tuneshine at %s: %s", name, err)
+            return
+        if (known := self._device_for_service(name)) is not None and known.base_url == base_url:
+            # a re-announcement of the device we already talk to: asking it to identify itself
+            # again would only take the one connection it can serve away from an update
+            return
+        await self._add_device(base_url, name, key)
+
+    async def _refresh_devices(self) -> None:
+        """Connect the devices that are configured or known on the network but not added yet."""
+        try:
+            if self._manual_addresses:
+                await self._refresh_configured_devices()
+            else:
+                await self._refresh_discovered_devices()
+        finally:
+            if not self.unloading:
+                self.mass.call_later(
+                    REFRESH_SECONDS, self._refresh_devices, task_id=self._refresh_task_id
+                )
+
+    async def _refresh_configured_devices(self) -> None:
+        """Connect the addresses configured by hand that have no device yet."""
+        pending = [
+            base_url
+            for base_url in self._manual_addresses
+            if base_url not in self._connected_addresses
+        ]
+        await asyncio.gather(*(self._add_device(base_url, base_url, None) for base_url in pending))
+
+    async def _refresh_discovered_devices(self) -> None:
+        """Connect the Tuneshine mDNS knows about that the provider has no device for."""
+        names = self.mass.discovery.get_mdns_service_names(MDNS_SERVICE_TYPE)
+        for name in sorted(names):
+            if (key := _service_key(name)) in self._service_device_ids:
+                continue
+            info = await self.mass.discovery.async_find_mdns_service(
+                MDNS_SERVICE_TYPE, _service_instance_name(key), timeout=MDNS_FIND_TIMEOUT
+            )
+            if info is None:
+                continue
+            try:
+                base_url = _base_url_from_service(info)
+            except TuneshineApiError as err:
+                self.logger.debug("Unable to use Tuneshine %s: %s", key, err)
+                continue
+            await self._add_device(base_url, key, key)
+
+    async def _add_device(self, base_url: str, name: str, service_key: str | None) -> None:
+        """
+        Validate the device at an address and add it to the known devices.
+
+        :param base_url: The device URL to connect to.
+        :param name: The name of the device or its mDNS service, for logs and bookkeeping.
+        :param service_key: The mDNS service name the device came from, if any.
+        """
+        device = TuneshineDevice(self.mass.http_session, base_url)
+        try:
             await device.connect()
         except TuneshineApiError as err:
-            self.logger.warning("Unable to validate Tuneshine at %s: %s", name, err)
+            # a device that is switched off or still booting is asked again on the next
+            # refresh, so the warning is only worth repeating when the reason changes
+            level = logging.DEBUG if base_url in self._failed_addresses else logging.WARNING
+            self._failed_addresses.add(base_url)
+            self.logger.log(level, "Unable to connect Tuneshine at %s: %s", name, err)
             return
+        self._failed_addresses.discard(base_url)
+        self._connected_addresses.add(base_url)
 
         hardware_id = device.hardware_id
         assert hardware_id is not None
-        previous_hardware_id = self._service_device_ids.get(name)
         if existing_device := self._devices.get(hardware_id):
-            # a re-announcement of a device we know: keep what its display shows
+            # a device we already know: keep what its display shows
             device.last_uri = existing_device.last_uri
-
         self._devices[hardware_id] = device
-        self._service_device_ids[name] = hardware_id
-        if (
-            previous_hardware_id
-            and previous_hardware_id != hardware_id
-            and previous_hardware_id not in self._service_device_ids.values()
-        ):
-            # the name now belongs to another device: the old one is gone
-            if self._handler is not None:
-                self._handler.cancel_clear(previous_hardware_id)
-            self._devices.pop(previous_hardware_id, None)
+        if service_key is not None:
+            previous_hardware_id = self._service_device_ids.get(service_key)
+            self._service_device_ids[service_key] = hardware_id
+            if (
+                previous_hardware_id is not None
+                and previous_hardware_id != hardware_id
+                and previous_hardware_id not in self._service_device_ids.values()
+            ):
+                # the name now belongs to another device: the old one is gone
+                self._drop_device(previous_hardware_id)
         self.logger.info("Discovered Tuneshine %s at %s", device.name, device.base_url)
+
+    def _drop_device(self, hardware_id: str) -> None:
+        """Forget a device and any pending clear for it."""
+        if self._handler is not None:
+            self._handler.cancel_clear(hardware_id)
+        if (device := self._devices.pop(hardware_id, None)) is not None:
+            self._connected_addresses.discard(device.base_url)
+            self.logger.info("Forgot Tuneshine %s at %s", device.name, device.base_url)
+
+    def _device_for_service(self, name: str) -> TuneshineDevice | None:
+        """Return the device a Tuneshine mDNS service name belongs to, if it is known."""
+        hardware_id = self._service_device_ids.get(_service_key(name))
+        return self._devices.get(hardware_id) if hardware_id is not None else None
 
 
 class TuneshineScrobbleHandler:
@@ -559,3 +823,21 @@ def build_animation_parameter_entries(tuned: Mapping[str, float]) -> list[Config
                 )
             )
     return entries
+
+
+def build_manual_addresses_config_entry(selected_addresses: list[str]) -> ConfigEntry:
+    """
+    Build the advanced setting that addresses devices without mDNS.
+
+    :param selected_addresses: The addresses configured so far.
+    """
+    return ConfigEntry(
+        key=CONF_MANUAL_ADDRESSES,
+        type=ConfigEntryType.STRING,
+        advanced=True,
+        default_value=[],
+        value=list(selected_addresses),
+        multi_value=True,
+        required=False,
+        validate=_validate_manual_addresses,
+    )

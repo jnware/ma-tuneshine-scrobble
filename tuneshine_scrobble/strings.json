@@ -23,6 +23,10 @@
         "snow": "Snowfall"
       }
     },
+    "manual_addresses": {
+      "label": "Manual device addresses",
+      "description": "Leave empty to find Tuneshine devices through mDNS. If a device is not found, or to skip mDNS discovery altogether, add its address here: an IP address, a hostname such as tuneshine-abcd.local, or an http:// URL, with an optional port. Devices added here are used instead of the ones mDNS finds."
+    },
     "animation_shine_loop_ms": {
       "label": "Shine: loop interval",
       "description": "How long one whole shine loop lasts, in milliseconds. The sweep and the still hold before it share this time."

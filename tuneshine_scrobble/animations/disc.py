@@ -46,9 +46,24 @@ HOLE_DIAMETER_MM: Final[float] = 15.0
 # Rotation is done at this multiple of the artwork size and scaled back down, which keeps
 # both the rotating artwork and the round edges smooth at 64 pixels.
 _SUPERSAMPLE: Final[int] = 4
-# a soft highlight fixed on the disc, as light catches a polished record: it gives the eye
-# something steady to read the turn against on flat artwork
-_SHEEN_PEAK: Final[float] = 0.10
+# The artwork sits inside the frame with this much black left round it, in pixels of the
+# artwork, so the soft light on the rim of the disc has somewhere to fall.
+_RIM_INSET: Final[float] = 0.6
+# A soft, faint line of light traces both the outer edge of the disc and the edge of the
+# centre hole: it lifts the disc off the black and makes the hole read as a hole. It never
+# turns with the artwork. The glow falls away over this many pixels of the artwork either
+# side of the edge, at this fraction of white at the edge itself.
+_RIM_GLOW: Final[float] = 0.30
+_RIM_SOFTNESS: Final[float] = 0.55
+# Two soft wedges of light, one on each side of the disc, at this angle from the bottom
+# horizontal edge, so light caught on the disc reads as a shine and gives the eye something
+# steady to read the turn against. They never turn either. They run the whole way from the
+# hole to the rim, softening away to either side of the diagonal rather than stopping at a
+# hard line.
+_SHEEN_PEAK: Final[float] = 0.26
+_SHEEN_ANGLE_DEGREES: Final[float] = 45.0
+# how narrowly the sheen hugs that diagonal: the higher, the tighter the two wedges
+_SHEEN_TIGHTNESS: Final[float] = 3.0
 
 
 def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
@@ -63,12 +78,12 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     size = image.size
     scale = _SUPERSAMPLE
     big_size = (size[0] * scale, size[1] * scale)
-    # the disc spans the whole artwork, so its radius is half the artwork's width
-    radius = size[0] / 2
+    # the disc spans the artwork, sunk in from the frame by the rim's room for its light
+    radius = size[0] / 2 - _RIM_INSET
     hole_radius = radius * HOLE_DIAMETER_MM / DISC_DIAMETER_MM
     scaled = image.resize(big_size, Image.Resampling.LANCZOS)
     mask = _disc_mask(big_size, radius * scale, hole_radius * scale)
-    sheen = _sheen_mask(big_size, radius * scale, size[1] * scale / 2)
+    light = _light_mask(big_size, radius * scale, hole_radius * scale)
     black = Image.new("RGB", big_size, (0, 0, 0))
     white = Image.new("RGB", big_size, (255, 255, 255))
     center = (big_size[0] / 2, big_size[1] / 2)
@@ -84,7 +99,7 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
             center=center,
         )
         disc = Image.composite(turned, black, mask)
-        disc = Image.composite(white, disc, sheen)
+        disc = Image.composite(white, disc, light)
         turn.append(disc.resize(size, Image.Resampling.LANCZOS))
     return turn
 
@@ -110,25 +125,47 @@ def _disc_mask(size: tuple[int, int], radius: float, hole_radius: float) -> Imag
     return mask
 
 
-def _sheen_mask(size: tuple[int, int], radius: float, center: float) -> Image.Image:
-    """Draw the alpha mask of the two soft wedges of light that sit on the disc."""
+def _light_mask(size: tuple[int, int], radius: float, hole_radius: float) -> Image.Image:
+    """
+    Draw the alpha mask of the still light on the disc: the rim glow and the sheen.
+
+    The rim follows the outer edge and the edge of the hole, and the sheen is a pair of
+    soft wedges lying on the diagonal that runs from the bottom left to the top right of
+    the disc. Both are cut once and drawn over every frame, so only the artwork turns.
+
+    :param size: The size of the mask, in supersampled pixels.
+    :param radius: The radius of the disc, in those pixels.
+    :param hole_radius: The radius of the centre hole, in those pixels.
+    """
     mask = Image.new("L", size, 0)
     values = []
+    center_x, center_y = size[0] / 2, size[1] / 2
+    soft = _RIM_SOFTNESS * _SUPERSAMPLE
+    sheen_angle = math.pi - math.radians(_SHEEN_ANGLE_DEGREES)
     for y in range(size[1]):
         for x in range(size[0]):
-            delta_x = x - center
-            delta_y = y - center
+            delta_x = x - center_x
+            delta_y = y - center_y
             distance = math.hypot(delta_x, delta_y)
-            if distance > radius:
-                values.append(0)
-                continue
-            # two wedges, one on each side, at the angle light would glance off the disc
-            angle = math.atan2(delta_y, delta_x)
-            spread = round(255 * _SHEEN_PEAK * (0.5 + 0.5 * math.cos(2 * (angle - 0.4))) ** 4)
-            # fade the light out towards the rim and the hole so it never looks painted on
-            edge = min(1.0, distance / (radius * 0.35)) * min(
-                1.0, (radius - distance) / (radius * 0.25)
+            light = _RIM_GLOW * max(
+                _glow(distance - radius, soft),
+                _glow(distance - hole_radius, soft),
             )
-            values.append(round(spread * edge))
+            if hole_radius < distance < radius:
+                angle = math.atan2(delta_y, delta_x)
+                # the light is even from the hole to the rim, and softens away either side
+                spread = (0.5 + 0.5 * math.cos(2 * (angle - sheen_angle))) ** _SHEEN_TIGHTNESS
+                light += _SHEEN_PEAK * spread
+            values.append(round(255 * min(1.0, light)))
     mask.putdata(values)
     return mask
+
+
+def _glow(distance: float, softness: float) -> float:
+    """
+    Return how bright a soft line of light is this far from its edge, from 0 to 1.
+
+    :param distance: How far the point is from the edge the light follows, in pixels.
+    :param softness: How far the light fades out from the edge, in pixels.
+    """
+    return math.exp(-((distance / softness) ** 2))

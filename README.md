@@ -97,7 +97,9 @@ seconds:
   before sweeping again (10 s loop).
 - **Rotating disc**: the artwork is cropped to a disc on black and turns once like a record on a
   player, in 312 frames so the turn stays smooth, with the CD's centre hole cut out (15 mm on a
-  120 mm disc) (10 s loop).
+  120 mm disc). A faint soft rim of light follows the outer edge of the disc and the edge of its
+  hole, and a subtle sheen of two soft wedges lies on the bottom-left to top-right diagonal; both
+  stay fixed while the artwork turns (10 s loop).
 - **Camera focus**: the artwork stays sharp for nine seconds, then the lens hunts for focus for
   three seconds: the view blurs while zooming in about 6 % and then comes back sharp, like a
   camera lens moving to find the subject (12 s loop).
@@ -144,14 +146,12 @@ while its animation is selected. A value outside the offered range is held insid
 
 The animation is baked into the uploaded image, so every track gets the same effect and the
 animation starts over on each track change. An animated WebP is larger than a still one (from about
-25 kB for the shine sweep to about 200 kB for the disc and pan at the finer frame rate, depending
+30 kB for the shine sweep to about 500 kB for the disc and pan at the finer frame rate, depending
 on the artwork) but well under the device's 768 kB limit, and the device needs no further requests
-to keep it playing. The Tuneshine's display shows a narrower colour range than the WebP file keeps,
-so the fine detail an animation could carry would not reach the screen; an animation is therefore
-encoded at the best quality that comes inside a 200 kB budget, and a very detailed artwork is
-encoded at a lower quality to fit it. If even that is not enough every other frame is dropped, so
-an animation always fits the device. The album-placeholder glyph that is drawn for tracks without
-artwork gets the same animation.
+to keep it playing. An animation is encoded at the best quality that comes inside a 512 kB
+budget, and a very detailed artwork is encoded at a lower quality to fit it. If even that is not
+enough every other frame is dropped, so an animation always fits the device. The album-placeholder
+glyph that is drawn for tracks without artwork gets the same animation.
 
 Animations that zoom or turn the artwork (disc, pan, focus) sample the artwork at 256 pixels and
 shrink each frame to the 64-pixel output, so the motion is cut from real detail instead of an

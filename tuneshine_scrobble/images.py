@@ -22,13 +22,12 @@ _MAX_COLOR_LIGHTNESS = 80
 _FOREGROUND_HUE_OFFSETS = tuple(0.28 + index * 0.04 for index in range(12))
 _STILL_ENCODE_METHOD = 6
 _ANIMATION_ENCODE_METHOD = 4
-# The device refuses an image over 768 kB, but its display shows a narrower colour range
-# than the WebP keeps: a bigger file would not look any better on the screen. Animations
-# therefore aim well inside the limit: the best of these qualities that fits the budget is
-# used, and an artwork detailed enough to overflow even the lowest has every other frame
-# dropped until it fits. The ladder stays fine, because a big jump down in quality makes
-# the encoder fold near-identical frames into one long hold.
-ANIMATION_BUDGET = 200 * 1024
+# The device refuses an image over 768 kB, so an animation is kept well inside that: the
+# best of these qualities that fits the budget is used, and an artwork detailed enough to
+# overflow even the lowest has every other frame dropped until it fits. The ladder stays
+# fine, because a big jump down in quality makes the encoder fold near-identical frames
+# into one long hold.
+ANIMATION_BUDGET = 512 * 1024
 # from the best quality to the smallest, in steps of five
 _ANIMATION_QUALITIES: tuple[int, ...] = tuple(range(100, 4, -5))
 RGBColor = tuple[int, int, int]

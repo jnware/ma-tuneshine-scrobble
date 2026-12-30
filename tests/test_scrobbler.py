@@ -804,13 +804,59 @@ def test_rotating_disc_cuts_a_cd_scale_hole() -> None:
     # the corners outside the round disc stay black
     assert max(_pixel(first, 0, 0)) < 16
     assert max(_pixel(first, 63, 63)) < 16
-    # the hole is black, sized 15 mm on a 120 mm disc
+    # the hole is black, sized 15 mm on a 120 mm disc; the built frame measures the cut
+    # itself, without the blur a lossy encode adds to its edge
+    artwork = fit_artwork(Image.open(BytesIO(_pattern_artwork())).convert("RGB"), SOURCE_SIZE)
+    built = disc_animation.build(artwork, parameters_for("disc"))[0]
     ratio = disc_animation.HOLE_DIAMETER_MM / disc_animation.DISC_DIAMETER_MM
-    expected_diameter = 2 * 32 * ratio
-    darkened = [x for x in range(22, 43) if sum(_pixel(first, x, 32)) < 24]
+    expected_diameter = 2 * 31.4 * ratio
+    darkened = [x for x in range(22, 43) if sum(_pixel(built, x, 32)) < 24]
     assert abs(len(darkened) - expected_diameter) <= 2
     # and the disc turns: the frames differ
     assert frames[0].tobytes() != frames[5].tobytes()
+
+
+def _flat_disc_frames() -> list[Image.Image]:
+    """Return the frames of the disc cut from a flat grey artwork, so only its light shows."""
+    flat = fit_artwork(Image.new("RGB", (64, 64), (60, 60, 60)), SOURCE_SIZE)
+    return disc_animation.build(flat, parameters_for("disc"))
+
+
+def test_rotating_disc_glows_softly_around_its_rim_and_hole() -> None:
+    """A faint fixed glow traces the outer edge of the disc and the edge of its hole."""
+    frame = _flat_disc_frames()[0]
+    flat_level = sum(_pixel(frame, 31, 20))
+    # the soft line of light sits on the outer edge, lifting the top and the side alike
+    assert sum(_pixel(frame, 32, 0)) > flat_level + 24
+    assert sum(_pixel(frame, 0, 32)) > flat_level + 24
+    # it also rings the centre hole: brighter than the artwork right beside the hole
+    assert sum(_pixel(frame, 36, 32)) > flat_level + 24
+    assert sum(_pixel(frame, 32, 27)) > flat_level + 24
+    # and it has faded away by the middle of the disc
+    assert sum(_pixel(frame, 32, 12)) < flat_level + 8
+    # the glow never reaches the black corners of the frame
+    assert max(_pixel(frame, 0, 0)) == 0
+    assert max(_pixel(frame, 63, 63)) == 0
+
+
+def test_rotating_disc_sheen_lies_at_45_degrees_and_never_turns() -> None:
+    """A subtle sheen crosses the disc on the bottom-left to top-right diagonal, still."""
+    frames = _flat_disc_frames()
+    frame = frames[0]
+    flat_level = sum(_pixel(frame, 31, 20))
+    # the light is brighter on the diagonal across the disc than off it
+    on_diagonal = sum(_pixel(frame, 14, 50)) + sum(_pixel(frame, 49, 14))
+    off_diagonal = sum(_pixel(frame, 14, 14)) + sum(_pixel(frame, 49, 50))
+    assert flat_level < on_diagonal
+    assert off_diagonal < on_diagonal
+    # the light runs the whole way from the hole to the rim, softening away either side
+    assert sum(_pixel(frame, 12, 51)) == pytest.approx(sum(_pixel(frame, 23, 40)))
+    assert sum(_pixel(frame, 40, 23)) == pytest.approx(sum(_pixel(frame, 51, 12)))
+    assert sum(_pixel(frame, 23, 40)) > sum(_pixel(frame, 23, 30))
+    # the flat artwork has no detail of its own, so every frame must be the same: the sheen
+    # and the rim glow are fixed while only the artwork under the disc turns
+    for other in frames[1:]:
+        assert other.tobytes() == frame.tobytes()
 
 
 def test_camera_focus_blurs_and_returns() -> None:
@@ -1052,6 +1098,7 @@ def test_animation_with_a_lot_of_detail_still_fits_the_device_limit() -> None:
 
 
 def test_animation_budget_is_well_inside_the_device_limit() -> None:
-    """An animation aims well under the device's 768 kB: the display cannot show more."""
-    assert ANIMATION_BUDGET <= 256 * 1024
-    assert ANIMATION_BUDGET < 768 * 1024
+    """An animation is kept well inside the 768 kB the device accepts."""
+    assert ANIMATION_BUDGET == 512 * 1024
+    # a comfortable margin: the device refuses anything over 768 kB
+    assert ANIMATION_BUDGET <= 768 * 1024 * 2 // 3

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import colorsys
 import hashlib
+from collections.abc import Mapping
 from functools import lru_cache
 from io import BytesIO
 
-from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, UnidentifiedImageError
 
-from .animations import ANIMATION_NONE, ANIMATIONS
+from .animations import ANIMATION_NONE, ANIMATIONS, parameters_for
+from .animations.parameters import ARTWORK_SIZE, SOURCE_SIZE, fit_artwork, frame_times
 
-TUNESHINE_IMAGE_SIZE = (64, 64)
 _MIN_CONTRAST_RATIO = 2.5
 _MIN_COLOR_LUMINANCE = 0.20
 _UPSCALE = 4
@@ -28,7 +29,12 @@ class TuneshineImageError(ValueError):
     """Image data could not be prepared for Tuneshine."""
 
 
-def encode_tuneshine_webp(image_data: bytes, *, animation: str = ANIMATION_NONE) -> bytes:
+def encode_tuneshine_webp(
+    image_data: bytes,
+    *,
+    animation: str = ANIMATION_NONE,
+    tuned: Mapping[str, object] | None = None,
+) -> bytes:
     """
     Crop artwork to a square and encode it as a 64-pixel WebP.
 
@@ -36,42 +42,64 @@ def encode_tuneshine_webp(image_data: bytes, *, animation: str = ANIMATION_NONE)
     :param animation: The animation to add to the artwork, or ``none`` for a still image.
         The Tuneshine plays an uploaded animated WebP by itself, so the loop needs no
         further updates.
+    :param tuned: The tuned animation parameters, by their config key. Each is held within
+        the range its setting allows; the rest keep the animation's defaults.
     """
     try:
         with Image.open(BytesIO(image_data)) as source:
-            image = ImageOps.fit(
-                source.convert("RGB"),
-                TUNESHINE_IMAGE_SIZE,
-                method=Image.Resampling.LANCZOS,
-            )
+            artwork = source.convert("RGB")
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as err:
         raise TuneshineImageError("Artwork could not be converted to WebP") from err
-    return _encode_image(image, animation=animation, message="Artwork could not be converted")
+    return _encode_artwork(
+        artwork, animation=animation, tuned=tuned, message="Artwork could not be converted"
+    )
 
 
-def _encode_image(image: Image.Image, *, animation: str, message: str) -> bytes:
-    """Encode a 64x64 artwork image as a still WebP or as an animation with the artwork."""
-    build = ANIMATIONS.get(animation) if animation != ANIMATION_NONE else None
-    if animation != ANIMATION_NONE and build is None:
+def _encode_artwork(
+    artwork: Image.Image,
+    *,
+    animation: str,
+    tuned: Mapping[str, object] | None,
+    message: str,
+) -> bytes:
+    """
+    Encode artwork as a still WebP or as an animation of every frame of one loop.
+
+    :param artwork: The artwork at whatever size it was fetched. A still image is fitted
+        to the artwork size. An animation receives the artwork at the source size, so one
+        that zooms or turns samples real detail; it fits every frame to the artwork size.
+    :param animation: The animation to add to the artwork, or ``none`` for a still image.
+    :param tuned: The tuned animation parameters, by their config key.
+    :param message: The error message used when the image cannot be encoded.
+    """
+    if animation == ANIMATION_NONE:
+        image = fit_artwork(artwork, ARTWORK_SIZE)
+        output = BytesIO()
+        try:
+            image.save(output, format="WEBP", quality=90, method=_STILL_ENCODE_METHOD)
+        except (OSError, ValueError) as err:
+            raise TuneshineImageError(message) from err
+        return output.getvalue()
+    if (known := ANIMATIONS.get(animation)) is None:
         raise TuneshineImageError(f"Unknown animation: {animation}")
+    params = parameters_for(animation, tuned)
+    # the animation owns every frame of the loop: it gets the artwork at the source size
+    # and hands back frames at the artwork size, which are saved in one animated WebP
+    source = fit_artwork(artwork, SOURCE_SIZE)
+    frames = known.builder(source, params)
+    durations = frame_times(params)
     output = BytesIO()
     try:
-        if build is None:
-            image.save(output, format="WEBP", quality=90, method=_STILL_ENCODE_METHOD)
-        else:
-            frames, durations = build(image)
-            # the animation owns every frame of the loop: its first frame is saved as the
-            # image and the rest are appended to it
-            frames[0].save(
-                output,
-                format="WEBP",
-                save_all=True,
-                append_images=frames[1:],
-                duration=durations,
-                loop=0,
-                quality=90,
-                method=_ANIMATION_ENCODE_METHOD,
-            )
+        frames[0].save(
+            output,
+            format="WEBP",
+            save_all=True,
+            append_images=frames[1:],
+            duration=durations,
+            loop=0,
+            quality=90,
+            method=_ANIMATION_ENCODE_METHOD,
+        )
     except (OSError, ValueError) as err:
         raise TuneshineImageError(message) from err
     return output.getvalue()
@@ -147,11 +175,23 @@ def _bright_color_candidates(hue: float, saturation: float) -> list[tuple[RGBCol
 
 @lru_cache(maxsize=256)
 def get_placeholder_webp(
-    album: str | None, artist: str | None, *, animation: str = ANIMATION_NONE
+    album: str | None,
+    artist: str | None,
+    *,
+    animation: str = ANIMATION_NONE,
+    tuned: tuple[tuple[str, object], ...] = (),
 ) -> bytes:
-    """Draw the UI's Lucide Disc3 placeholder over deterministic album colors."""
+    """
+    Draw the UI's Lucide Disc3 placeholder over deterministic album colors.
+
+    :param album: The album name the placeholder colors come from.
+    :param artist: The artist name, used when the album is unknown.
+    :param animation: The animation to add to the placeholder, or ``none`` for still.
+    :param tuned: The tuned animation parameters as hashable key/value pairs, by their
+        config key, so the cache tells apart placeholders drawn with different tuning.
+    """
     background, foreground = get_album_colors(album, artist)
-    size = TUNESHINE_IMAGE_SIZE[0] * _UPSCALE
+    size = ARTWORK_SIZE * _UPSCALE
     center = size / 2
     icon_scale = _ALBUM_ICON_SCALE * _UPSCALE
     image = Image.new("RGB", (size, size), color=background)
@@ -195,9 +235,12 @@ def get_placeholder_webp(
         width=line_width,
     )
 
-    image = image.resize(TUNESHINE_IMAGE_SIZE, Image.Resampling.LANCZOS)
-    return _encode_image(
-        image, animation=animation, message="Album placeholder could not be encoded"
+    artwork = image.resize((SOURCE_SIZE, SOURCE_SIZE), Image.Resampling.LANCZOS)
+    return _encode_artwork(
+        artwork,
+        animation=animation,
+        tuned=dict(tuned),
+        message="Album placeholder could not be encoded",
     )
 
 

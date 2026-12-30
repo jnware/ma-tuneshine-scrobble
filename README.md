@@ -79,11 +79,48 @@ seconds:
   top, so the cover fills the frame and its middle stays in view (10 s loop).
 - **Snowfall**: small soft flakes fall across the artwork, forever (10 s loop).
 
+Every animation is cut from the same small set of parameters, and each one states its own
+defaults:
+
+| Parameter | Meaning | Shine sweep | Rotating disc | Camera focus | Slow pan | Snowfall |
+|---|---|---|---|---|---|---|
+| loop interval (`loop_ms`) | how long one loop lasts | 10000 ms | 10000 ms | 12000 ms | 10000 ms | 10000 ms |
+| motion duration (`motion_ms`) | how long the moving part lasts; the rest holds the artwork still | 800 ms | 10000 ms | 3000 ms | 10000 ms | 10000 ms |
+| frame time (`frame_ms`) | how long one frame stays on screen | 40 ms | 100 ms | 50 ms | 100 ms | 100 ms |
+| effect size (`size`) | the width of the highlight, the blur depth or the widest flake, in pixels | 20 px | - | 2.6 px | - | 1.15 px |
+| zoom (`zoom`) | how far the view is enlarged before it looks at the artwork | - | - | 1.06x | 1.7x | - |
+| flake count (`count`) | how many flakes fall | - | - | - | - | 28 |
+
+The frame time is not offered as a setting: it decides how many frames a loop is cut into, and
+changing it breaks the loop's timing. The shine's 75 degree sweep angle and the disc's CD-scaled
+centre hole are fixed for the same reason.
+
+The parameters that can be tuned appear under the advanced options of the plugin, each shown only
+while its animation is selected. A value outside the offered range is held inside it:
+
+| Setting | Range | Step |
+|---|---|---|
+| Shine: loop interval | 5 - 30 s | 0.5 s |
+| Shine: sweep duration | 0.4 - 2 s | 50 ms |
+| Shine: highlight width | 8 - 30 px | 0.5 px |
+| Disc: rotation period | 4 - 30 s | 0.5 s |
+| Focus: loop length | 6 - 30 s | 0.5 s |
+| Focus: focus hunt duration | 1 - 6 s | 250 ms |
+| Focus: blur depth | 1 - 4 px | 0.1 px |
+| Pan: lap length | 4 - 30 s | 0.5 s |
+| Pan: zoom | 1 - 2x | 0.05x |
+| Snowfall: flake size | 1 - 2 px | 0.05 px |
+| Snowfall: flake count | 8 - 60 | 1 |
+
 The animation is baked into the uploaded image, so every track gets the same effect and the
 animation starts over on each track change. An animated WebP is larger than a still one (from about
 10 kB for the shine sweep to about 100 kB for the snowfall, depending on the artwork) but well
 under the device's 768 kB limit, and the device needs no further requests to keep it playing. The
 album-placeholder glyph that is drawn for tracks without artwork gets the same animation.
+
+Animations that zoom or turn the artwork (disc, pan, focus) sample the artwork at 256 pixels and
+shrink each frame to the 64-pixel output, so the motion is cut from real detail instead of an
+upscaled thumbnail.
 
 Animated WebP images must be exactly 64x64 or the device shows only the first frame, which is why
 the plugin always encodes the animation at that size.

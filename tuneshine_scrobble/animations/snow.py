@@ -7,42 +7,71 @@ from typing import Final
 
 from PIL import Image
 
+from .parameters import (
+    ARTWORK_SIZE,
+    COUNT,
+    FRAME_MS,
+    LOOP_MS,
+    MOTION_MS,
+    SIZE,
+    Parameters,
+    Setting,
+    fit_artwork,
+    motion_frames,
+)
+
 # the config value that selects this animation
 NAME: Final[str] = "snow"
 
 # Snow falls without pausing: every frame moves every flake, and the loop closes because
 # each flake is placed on a fixed vertical cycle, so a flake leaving the bottom is the
 # same flake that appears again at the top. A full cycle of the slowest flake is the loop.
-LOOP_MS: Final[int] = 10000
-FRAMES: Final[int] = 100
-FRAME_MS: Final[int] = LOOP_MS // FRAMES
+DEFAULTS: Final[Parameters] = {
+    LOOP_MS: 10000,
+    # the snow never rests; the fall takes the whole loop
+    MOTION_MS: 10000,
+    FRAME_MS: 100,
+    # the widest flake's radius, in pixels of the 64-pixel artwork
+    SIZE: 1.15,
+    COUNT: 28,
+}
 
-# Flakes are single pixels with a soft halo, spread over the artwork, and never still.
-_FLAKE_COUNT: Final[int] = 28
-_FLAKE_MIN_RADIUS: Final[float] = 0.55
-_FLAKE_MAX_RADIUS: Final[float] = 1.15
+# the parameters a user may tune, and the range each may take
+SETTINGS: Final[dict[str, Setting]] = {
+    SIZE: Setting(minimum=1.0, maximum=2.0, step=0.05),
+    COUNT: Setting(minimum=8, maximum=60, step=1, integer=True),
+}
+
+# the smallest flake is this fraction of the widest, so flakes vary in size but never
+# vanish or outgrow the largest one the SIZE setting asks for
+_MIN_FLAKE_RATIO: Final[float] = 0.48
 _FLAKE_PEAK: Final[float] = 0.92
 
 
-def build(image: Image.Image) -> tuple[list[Image.Image], list[int]]:
+def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     """
-    Build the frames of one snowing loop for an artwork image.
+    Build the frames of one snowing loop.
 
-    :param image: The 64x64 artwork to snow over.
-    :returns: Every frame of one loop, and how long each stays on screen.
+    :param artwork: The artwork, of any size; it is fitted to the artwork size.
+    :param params: The parameters of the animation.
+    :returns: Every frame of one loop.
     """
+    image = fit_artwork(artwork, ARTWORK_SIZE)
     size = image.size
-    flakes = _make_flakes(size)
-    frames = []
-    for index in range(FRAMES):
-        progress = index / FRAMES
+    flakes = _make_flakes(size, int(params[COUNT]), params[SIZE])
+    white = Image.new("RGB", size, (255, 255, 255))
+    frames = motion_frames(params)
+    snow: list[Image.Image] = []
+    for index in range(frames):
         mask = Image.new("L", size)
-        mask.putdata(_snow_values(size, flakes, progress))
-        frames.append(Image.composite(Image.new("RGB", size, (255, 255, 255)), image, mask))
-    return frames, [FRAME_MS] * FRAMES
+        mask.putdata(_snow_values(size, flakes, index / frames))
+        snow.append(Image.composite(white, image, mask))
+    return snow
 
 
-def _make_flakes(size: tuple[int, int]) -> list[tuple[float, float, float, float, float]]:
+def _make_flakes(
+    size: tuple[int, int], count: int, max_radius: float
+) -> list[tuple[float, float, float, float, float]]:
     """
     Return the fixed snowflakes of one loop.
 
@@ -51,18 +80,19 @@ def _make_flakes(size: tuple[int, int]) -> list[tuple[float, float, float, float
     loop, its size, and how far it sways side to side.
 
     :param size: The artwork size in pixels.
+    :param count: How many flakes to draw.
+    :param max_radius: The radius of the widest flake, in pixels.
     """
+    min_radius = max_radius * _MIN_FLAKE_RATIO
     flakes: list[tuple[float, float, float, float, float]] = []
-    for index in range(_FLAKE_COUNT):
+    for index in range(count):
         # a fixed spread: no two flakes share a column, a speed or a size, so the snow
         # never pulses in step and the loop has no visible repetition
         phase_x = ((index * 37) % size[0]) + ((index * 13) % 7) / 7
         spin_start = (index * 53) % 100 / 100
         # whole cycles per loop, so every flake returns to where it started
         fall_speed = float(1 + (index * 7) % 3)
-        radius = _FLAKE_MIN_RADIUS + (index * 31 % 100) / 100 * (
-            _FLAKE_MAX_RADIUS - _FLAKE_MIN_RADIUS
-        )
+        radius = min_radius + (index * 31 % 100) / 100 * (max_radius - min_radius)
         drift = (index * 17) % 9 / 9 * (0.5 if index % 2 else -0.5)
         flakes.append((phase_x, spin_start, fall_speed, radius, drift))
     return flakes

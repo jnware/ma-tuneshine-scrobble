@@ -17,12 +17,18 @@ from music_assistant.helpers.scrobbler import ScrobblerConfig
 from music_assistant.helpers.util import format_ip_for_url, get_ip_addresses_from_zeroconf
 from music_assistant.models.plugin import PluginProvider
 
-from .animations import ANIMATION_NONE, ANIMATION_VALUES
+from .animations import (
+    ANIMATION_NONE,
+    ANIMATION_VALUES,
+    ANIMATIONS,
+    parameter_key,
+    settings_of,
+)
 from .api import TuneshineApiError, TuneshineDevice
 from .images import TuneshineImageError, encode_tuneshine_webp, get_placeholder_webp
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
     from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
     from music_assistant_models.provider import ProviderManifest
     from zeroconf.asyncio import AsyncServiceInfo
@@ -43,6 +49,19 @@ CLEAR_BUFFER_SECONDS: Final[float] = 2.0
 # The most time an unload may spend clearing displays: the server waits for every provider
 # to unload, and a device that no longer answers must not hold the shutdown up.
 CLEAR_ON_UNLOAD_TIMEOUT: Final[float] = 5.0
+
+
+def _as_number(value: ConfigValueType) -> float | None:
+    """
+    Return a configured value as a number, or None when it is not one.
+
+    A boolean is a config flag rather than a number, despite being an int in Python.
+
+    :param value: The configured value to read.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
 
 
 def _clear_task_id(hardware_id: str) -> str:
@@ -95,7 +114,18 @@ class TuneshineScrobbleProvider(PluginProvider):
             *(await ScrobblerConfig.get_shared_config_entries(self.mass, None)),
             build_target_device_config_entry(self._devices, selected_device_id),
             build_animation_config_entry(selected_animation),
+            *build_animation_parameter_entries(self._tuned_parameters()),
         )
+
+    def _tuned_parameters(self) -> dict[str, float]:
+        """Return the tuned animation parameters configured for every animation."""
+        tuned: dict[str, float] = {}
+        for animation, known in ANIMATIONS.items():
+            for param, setting in known.settings.items():
+                key = parameter_key(animation, param)
+                if (value := _as_number(self.get_config_value(key, None))) is not None:
+                    tuned[key] = setting.clamp(value)
+        return tuned
 
     async def loaded_in_mass(self) -> None:
         """Create the report handler after provider registration."""
@@ -113,6 +143,7 @@ class TuneshineScrobbleProvider(PluginProvider):
                 animation=self.get_config_value(
                     CONF_ARTWORK_ANIMATION, ANIMATION_NONE, return_type=str
                 ),
+                tuned=tuple(sorted(self._tuned_parameters().items())),
             ),
         )
 
@@ -354,6 +385,7 @@ class TuneshineScrobbleHandler:
                             encode_tuneshine_webp,
                             thumbnail,
                             animation=self.display.animation,
+                            tuned=self.display.tuned_parameters,
                         ),
                         True,
                     )
@@ -368,6 +400,7 @@ class TuneshineScrobbleHandler:
             report.album,
             report.artist,
             animation=self.display.animation,
+            tuned=self.display.tuned,
         )
         return placeholder, False
 
@@ -436,6 +469,19 @@ class TuneshineDisplayOptions:
 
     device_id: str | None = None
     animation: str = ANIMATION_NONE
+    # the tuned animation parameters as hashable key/value pairs, so the placeholder cache
+    # tells placeholders of different tuning apart
+    tuned: tuple[tuple[str, float], ...] = ()
+
+    @property
+    def tuned_parameters(self) -> dict[str, float]:
+        """Return the tuned animation parameters of the selected animation, by config key."""
+        tuned = dict(self.tuned)
+        return {
+            parameter_key(self.animation, param): tuned[parameter_key(self.animation, param)]
+            for param in settings_of(self.animation)
+            if parameter_key(self.animation, param) in tuned
+        }
 
 
 def build_target_device_config_entry(
@@ -483,3 +529,33 @@ def build_animation_config_entry(selected_animation: str) -> ConfigEntry:
         options=[ConfigValueOption(value) for value in ANIMATION_VALUES],
         required=False,
     )
+
+
+def build_animation_parameter_entries(tuned: Mapping[str, float]) -> list[ConfigEntry]:
+    """
+    Build the advanced settings that tune the parameters of every animation.
+
+    Each setting is shown only while its animation is the selected one. Parameters that
+    the animation needs to behave, such as how its frames are cut, are not offered.
+
+    :param tuned: The tuned values configured so far, by config key.
+    """
+    entries: list[ConfigEntry] = []
+    for animation, known in ANIMATIONS.items():
+        for param, setting in known.settings.items():
+            key = parameter_key(animation, param)
+            default = known.defaults[param]
+            entries.append(
+                ConfigEntry(
+                    key=key,
+                    type=ConfigEntryType.INTEGER if setting.integer else ConfigEntryType.FLOAT,
+                    default_value=default,
+                    value=tuned.get(key, default),
+                    range=setting.range,
+                    step=setting.step,
+                    advanced=True,
+                    depends_on=CONF_ARTWORK_ANIMATION,
+                    depends_on_value=animation,
+                )
+            )
+    return entries

@@ -7,45 +7,68 @@ from typing import Final
 
 from PIL import Image, ImageFilter
 
+from .parameters import (
+    ARTWORK_SIZE,
+    FRAME_MS,
+    LOOP_MS,
+    MOTION_MS,
+    SIZE,
+    ZOOM,
+    Parameters,
+    Setting,
+    fit_artwork,
+    loop_frames,
+    motion_frames,
+)
+
 # the config value that selects this animation
 NAME: Final[str] = "focus"
 
-# One loop holds the artwork sharp for nine seconds, then hunts for focus and settles on it
-# again over the last three, like a camera lens moving in and out to find the subject.
-LOOP_MS: Final[int] = 12000
-SHARP_MS: Final[int] = 9000
-HUNT_FRAMES: Final[int] = 60
-HUNT_FRAME_MS: Final[int] = (LOOP_MS - SHARP_MS) // HUNT_FRAMES
+# One loop holds the artwork sharp, then hunts for focus and settles on it again, like a
+# camera lens moving in and out to find the subject.
+DEFAULTS: Final[Parameters] = {
+    LOOP_MS: 12000,
+    # the hunt takes the last three seconds of the loop
+    MOTION_MS: 3000,
+    FRAME_MS: 50,
+    # the furthest the artwork drifts out of focus, as a blur radius in pixels at the
+    # 64-pixel artwork size; deeper than about 3 and the artwork turns to blocks
+    SIZE: 2.6,
+    # the lens also breathes a little: at the blurriest point the view is this much closer
+    # in, which, together with the blur, reads as the lens moving to find the focus
+    ZOOM: 0.06,
+}
 
-# The furthest the artwork drifts out of focus, as a Gaussian blur radius in pixels at the
-# 64-pixel output size. Deeper than this and the artwork turns to blocks.
-_MAX_BLUR_RADIUS: Final[float] = 2.6
-# The lens also breathes a little: at the blurriest point the view is this much closer in,
-# which, together with the blur, reads as the lens moving to find the focus.
-_MAX_ZOOM: Final[float] = 0.06
+# the parameters a user may tune, and the range each may take
+SETTINGS: Final[dict[str, Setting]] = {
+    LOOP_MS: Setting(minimum=6000, maximum=30000, step=500, integer=True),
+    MOTION_MS: Setting(minimum=1000, maximum=6000, step=250, integer=True),
+    SIZE: Setting(minimum=1.0, maximum=4.0, step=0.1),
+}
 
 
-def build(image: Image.Image) -> tuple[list[Image.Image], list[int]]:
+def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     """
-    Build the frames of one camera focus loop for an artwork image.
+    Build the frames of one camera focus loop.
 
-    :param image: The 64x64 artwork to blur out of focus and back.
-    :returns: The sharp artwork followed by the hunting frames, and how long every
-        frame stays on screen in milliseconds.
+    :param artwork: The artwork, of any size; it is fitted to the artwork size.
+    :param params: The parameters of the animation.
+    :returns: The sharp artwork followed by the hunting frames.
     """
-    # the artwork frame opens the loop and stays up while the picture is in focus
-    frames = [image.copy()]
-    durations = [SHARP_MS]
-    for index in range(HUNT_FRAMES):
-        progress = (index + 1) / (HUNT_FRAMES + 1)
+    image = fit_artwork(artwork, ARTWORK_SIZE)
+    blur = params[SIZE]
+    zoom = params[ZOOM]
+    frames = motion_frames(params)
+    hunt = []
+    for index in range(frames):
+        progress = (index + 1) / (frames + 1)
         # the depth of the hunt rises and falls once over the loop: a sine and a triangle
         # blended so the turn at full blur is rounded but never stalls there, and the
         # loop settles back on the artwork it started from
         depth = 0.5 * (math.sin(math.pi * progress) + 1 - abs(2 * progress - 1))
-        frame = _zoom(image, 1 + _MAX_ZOOM * depth)
-        frames.append(frame.filter(ImageFilter.GaussianBlur(_MAX_BLUR_RADIUS * depth)))
-        durations.append(HUNT_FRAME_MS)
-    return frames, durations
+        frame = _zoom(image, 1 + zoom * depth) if zoom else image.copy()
+        hunt.append(frame.filter(ImageFilter.GaussianBlur(blur * depth)))
+    return loop_frames(image.copy(), hunt, params)
 
 
 def _zoom(image: Image.Image, scale: float) -> Image.Image:

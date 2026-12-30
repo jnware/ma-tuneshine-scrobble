@@ -7,6 +7,7 @@ import math
 import struct
 from collections.abc import Callable
 from io import BytesIO
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -19,13 +20,30 @@ from music_assistant.helpers.scrobbler import ScrobblerConfig
 from tests import DOMAIN
 from tuneshine_scrobble import (
     ALL_TUNESHINES,
+    CONF_ARTWORK_ANIMATION,
     TuneshineDisplayOptions,
     TuneshineScrobbleHandler,
     build_animation_config_entry,
+    build_animation_parameter_entries,
     build_target_device_config_entry,
 )
-from tuneshine_scrobble.animations import ANIMATION_VALUES, shine
+from tuneshine_scrobble.animations import (
+    ANIMATION_VALUES,
+    ANIMATIONS,
+    parameter_key,
+    parameters_for,
+    shine,
+)
 from tuneshine_scrobble.animations import disc as disc_animation
+from tuneshine_scrobble.animations import pan as pan_animation
+from tuneshine_scrobble.animations.parameters import (
+    FRAME_MS,
+    LOOP_MS,
+    MOTION_MS,
+    SIZE,
+    SOURCE_SIZE,
+    fit_artwork,
+)
 from tuneshine_scrobble.api import TuneshineApiError, TuneshineDevice
 from tuneshine_scrobble.images import (
     TuneshineImageError,
@@ -159,7 +177,7 @@ def _handler(
     config: ScrobblerConfig | None = None,
     target_device_id: str | None = None,
     mass: _FakeMass | None = None,
-    animation: str = "none",
+    display: TuneshineDisplayOptions | None = None,
 ) -> TuneshineScrobbleHandler:
     """Create a handler with one in-memory device."""
     return TuneshineScrobbleHandler(
@@ -167,7 +185,7 @@ def _handler(
         config or ScrobblerConfig(suffix_version=True),
         {"device-1": cast("TuneshineDevice", device)},
         mass=cast("MusicAssistant", mass or _FakeMass()),
-        display=TuneshineDisplayOptions(device_id=target_device_id, animation=animation),
+        display=display or TuneshineDisplayOptions(device_id=target_device_id),
     )
 
 
@@ -572,6 +590,12 @@ def _animation_frame_durations(data: bytes) -> list[int]:
     return durations
 
 
+SHINE_LOOP_MS = int(shine.DEFAULTS[LOOP_MS])
+SHINE_SWEEP_MS = int(shine.DEFAULTS[MOTION_MS])
+SHINE_FRAME_MS = int(shine.DEFAULTS[FRAME_MS])
+SHINE_REST_MS = SHINE_LOOP_MS - SHINE_SWEEP_MS
+
+
 def _pattern_artwork() -> bytes:
     """Return PNG artwork with detail across it, for animations that need some."""
     output = BytesIO()
@@ -601,7 +625,7 @@ def test_shine_animation_loops_the_artwork() -> None:
     # a loop count of 0 repeats the animation until the device is told otherwise
     assert chunks[b"ANIM"][4:6] == b"\x00\x00"
     assert len(_animation_frame_durations(animated)) > 1
-    assert sum(_animation_frame_durations(animated)) == shine.LOOP_MS
+    assert sum(_animation_frame_durations(animated)) == SHINE_LOOP_MS
     with Image.open(BytesIO(animated)) as image:
         assert image.size == (64, 64)
 
@@ -611,17 +635,17 @@ def test_shine_animation_keeps_every_sweep_frame_after_encoding() -> None:
     animated = encode_tuneshine_webp(_png_artwork(), animation="shine")
     durations = _animation_frame_durations(animated)
 
-    assert durations[0] == shine.REST_MS
-    assert durations[1:] == [shine.SWEEP_FRAME_MS] * shine.SWEEP_FRAMES
-    assert sum(durations) == shine.LOOP_MS
+    assert durations[0] == SHINE_REST_MS
+    assert durations[1:] == [SHINE_FRAME_MS] * (SHINE_SWEEP_MS // SHINE_FRAME_MS)
+    assert sum(durations) == SHINE_LOOP_MS
 
 
 def test_shine_animation_holds_the_plain_artwork_between_sweeps() -> None:
     """Each loop rests on the untouched artwork, then sweeps once and fades out."""
     durations = _animation_frame_durations(encode_tuneshine_webp(_png_artwork(), animation="shine"))
 
-    assert durations[0] > shine.LOOP_MS // 2
-    assert durations[1:] == [shine.SWEEP_FRAME_MS] * len(durations[1:])
+    assert durations[0] > SHINE_LOOP_MS // 2
+    assert durations[1:] == [SHINE_FRAME_MS] * len(durations[1:])
     assert len(durations) > 1
 
 
@@ -695,7 +719,7 @@ def test_placeholder_can_carry_the_shine_animation() -> None:
     animated = get_placeholder_webp("Album", "Artist", animation="shine")
 
     assert animated != get_placeholder_webp("Album", "Artist")
-    assert sum(_animation_frame_durations(animated)) == shine.LOOP_MS
+    assert sum(_animation_frame_durations(animated)) == SHINE_LOOP_MS
     with Image.open(BytesIO(animated)) as image:
         assert image.size == (64, 64)
 
@@ -703,11 +727,11 @@ def test_placeholder_can_carry_the_shine_animation() -> None:
 async def test_shine_setting_animates_uploaded_artwork() -> None:
     """The shine option turns the artwork sent to the device into a looping animation."""
     device = _RecordingDevice()
-    handler = _handler(device, animation="shine")
+    handler = _handler(device, display=TuneshineDisplayOptions(animation="shine"))
 
     await handler.on_media_item_played(_report())
 
-    assert sum(_animation_frame_durations(device.images[0])) == shine.LOOP_MS
+    assert sum(_animation_frame_durations(device.images[0])) == SHINE_LOOP_MS
 
 
 async def test_artwork_is_still_by_default() -> None:
@@ -812,3 +836,126 @@ def test_snowing_animation_keeps_moving() -> None:
         for i in range(8)
     ]
     assert all(step > 0 for step in steps)
+
+
+def test_shine_settings_tune_loop_sweep_and_width() -> None:
+    """The shine's loop interval, sweep duration and highlight width can be tuned."""
+    tuned = {
+        parameter_key("shine", LOOP_MS): 16000,
+        parameter_key("shine", MOTION_MS): 1200,
+        parameter_key("shine", SIZE): 12.0,
+    }
+    tuned_data = encode_tuneshine_webp(_pattern_artwork(), animation="shine", tuned=tuned)
+    durations = _animation_frame_durations(tuned_data)
+
+    # the loop lasts the tuned 16 seconds, and the sweep takes the tuned 1.2 seconds
+    assert sum(durations) == 16000
+    assert sum(durations[1:]) == 1200
+    assert durations[0] == 16000 - 1200
+    assert durations[1] == 40
+    # the narrower band changes far fewer pixels on its busiest frame than the default
+    default = encode_tuneshine_webp(_pattern_artwork(), animation="shine")
+    assert _swept_pixels(tuned_data) < _swept_pixels(default)
+
+
+def _swept_pixels(data: bytes) -> int:
+    """Return how many pixels the sweep's busiest frame changes from the plain artwork."""
+    frames = _frames(data)
+    plain = frames[0].convert("L").tobytes()
+    return max(
+        sum(1 for a, b in zip(plain, frame.convert("L").tobytes(), strict=True) if a != b)
+        for frame in frames[1:]
+    )
+
+
+def test_every_animation_offers_tunable_settings() -> None:
+    """Every animation has at least one tunable parameter, within a valid range."""
+    for name, animation in ANIMATIONS.items():
+        assert animation.settings, f"{name} has nothing to tune"
+        for param, setting in animation.settings.items():
+            assert param in animation.defaults, f"{name} tunes unknown parameter {param}"
+            assert setting.minimum < setting.maximum
+            default = animation.defaults[param]
+            assert setting.minimum <= default <= setting.maximum, (
+                f"{name}.{param} default out of range"
+            )
+
+
+def test_tuned_parameters_are_clamped_to_their_range() -> None:
+    """A tuned value outside the setting's range is held inside it."""
+    params = parameters_for("shine", {parameter_key("shine", SIZE): 9999.0})
+    assert params[SIZE] == shine.SETTINGS[SIZE].maximum
+
+
+def test_animation_builders_do_not_mutate_the_shared_parameters() -> None:
+    """A tuned parameter changes only the animation being drawn."""
+    before = parameters_for("shine")
+    parameters_for("shine", {parameter_key("shine", LOOP_MS): 15000})
+    assert parameters_for("shine") == before
+
+
+def test_panning_samples_the_full_size_artwork() -> None:
+    """Panning draws from the source artwork's detail, not an upscaled 64-pixel thumbnail."""
+    # a 256px artwork made of single-pixel dots: an upscaled 64-pixel thumbnail would blur
+    # them into a flat wash, so the dots only survive if the pan samples the large source
+    large = Image.new("RGB", (256, 256), (0, 0, 0))
+    draw = ImageDraw.Draw(large)
+    for y in range(0, 256, 4):
+        for x in range(0, 256, 4):
+            draw.point((x, y), fill=(255, 255, 255))
+    source = fit_artwork(large, SOURCE_SIZE)
+    frames = pan_animation.build(source, parameters_for("pan"))
+    small = fit_artwork(large, 64).resize((SOURCE_SIZE, SOURCE_SIZE), Image.Resampling.NEAREST)
+    upscaled = pan_animation.build(small, parameters_for("pan"))
+
+    assert _detail(frames[0]) > _detail(upscaled[0]) * 3
+
+
+def _detail(image: Image.Image) -> float:
+    """Return how much neighboring pixels of an image differ, one measure of detail."""
+    pixels = image.convert("L").tobytes()
+    return sum(abs(a - b) for a, b in pairwise(pixels)) / len(pixels)
+
+
+def test_animation_parameters_are_offered_as_advanced_settings() -> None:
+    """Every tunable parameter of every animation is an advanced setting gated on it."""
+    entries = build_animation_parameter_entries({})
+
+    by_key = {entry.key: entry for entry in entries}
+    for name, animation in ANIMATIONS.items():
+        for param, setting in animation.settings.items():
+            key = parameter_key(name, param)
+            entry = by_key[key]
+            assert entry.advanced
+            assert entry.depends_on == CONF_ARTWORK_ANIMATION
+            assert entry.depends_on_value == name
+            assert entry.range == setting.range
+            assert entry.step == setting.step
+            assert entry.default_value == animation.defaults[param]
+            assert entry.value == animation.defaults[param]
+    # the frame time is not offered: it decides the frame count and would break the loop
+    assert not any(key.endswith(FRAME_MS) for key in by_key)
+
+
+def test_advanced_settings_show_the_tuned_value() -> None:
+    """A tuned value is shown on its setting instead of the default."""
+    key = parameter_key("pan", "zoom")
+    entry = next(e for e in build_animation_parameter_entries({key: 1.4}) if e.key == key)
+
+    assert entry.value == 1.4
+    assert entry.default_value == 1.7
+
+
+async def test_tuned_animation_setting_reaches_the_encoded_artwork() -> None:
+    """A tuned parameter configured on the provider is used for the artwork sent out."""
+    device = _RecordingDevice()
+    tuned = ((parameter_key("shine", LOOP_MS), 15000.0),)
+    handler = _handler(
+        device,
+        display=TuneshineDisplayOptions(animation="shine", tuned=tuned),
+    )
+
+    await handler.on_media_item_played(_report())
+
+    # the tuned 15 second loop is what the device receives, not the 10 second default
+    assert sum(_animation_frame_durations(device.images[0])) == 15000

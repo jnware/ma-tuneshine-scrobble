@@ -3,80 +3,134 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Final
 
 from PIL import Image
 
+from .parameters import (
+    ARTWORK_SIZE,
+    FRAME_MS,
+    LOOP_MS,
+    MOTION_MS,
+    SIZE,
+    Parameters,
+    Setting,
+    fit_artwork,
+    loop_frames,
+    motion_frames,
+)
+
 # the config value that selects this animation
 NAME: Final[str] = "shine"
 
-# One loop holds the artwork first, then sweeps a highlight across it. An animated WebP can
-# only loop as a whole, so the hold is part of the loop: the loop starts and ends on the
-# untouched artwork, which keeps the repeat seamless and lets a track change show the new
-# artwork before the sweep starts.
-LOOP_MS: Final[int] = 10000
-SWEEP_FRAMES: Final[int] = 20
-SWEEP_FRAME_MS: Final[int] = 40
-REST_MS: Final[int] = LOOP_MS - SWEEP_FRAMES * SWEEP_FRAME_MS
+# One loop holds the artwork still, then sweeps a highlight across it. An animated WebP
+# can only loop as a whole, so the hold is part of the loop: the loop starts and ends on
+# the untouched artwork, which keeps the repeat seamless and lets a track change show the
+# new artwork before the sweep starts.
+DEFAULTS: Final[Parameters] = {
+    # how long the whole loop lasts, in milliseconds
+    LOOP_MS: 10000,
+    # how long the sweep itself takes; the rest of the loop holds the artwork still
+    MOTION_MS: 800,
+    # how long one sweeping frame stays on screen; the sweep is cut into this many frames
+    FRAME_MS: 40,
+    # half the width of the highlight band across its sweep, in pixels of the artwork
+    SIZE: 20,
+}
 
-# The highlight is a wide soft band with a brighter core. It is a steep diagonal, its band
-# line at 75 degrees from horizontal, sweeping across the artwork along its perpendicular.
+# the parameters a user may tune, and the range each may take
+SETTINGS: Final[dict[str, Setting]] = {
+    LOOP_MS: Setting(minimum=5000, maximum=30000, step=500, integer=True),
+    MOTION_MS: Setting(minimum=400, maximum=2000, step=50, integer=True),
+    SIZE: Setting(minimum=8.0, maximum=30.0, step=0.5),
+}
+
+# The highlight is a steep diagonal, its band line at this angle from horizontal, sweeping
+# across the artwork along its perpendicular. The angle is not a setting: the highlight is
+# cut for this one.
 ANGLE_DEGREES: Final[int] = 75
 _ANGLE_RADIANS = math.radians(ANGLE_DEGREES)
 _NORMAL_X = math.sin(_ANGLE_RADIANS)
 _NORMAL_Y = math.cos(_ANGLE_RADIANS)
-_BAND_HALF_WIDTH = 20.0
-_BAND_PEAK = 0.42
-_CORE_WIDTH = 4.0
-_CORE_PEAK = 0.42
+_BAND_PEAK: Final[float] = 0.42
+_CORE_PEAK: Final[float] = 0.42
+# the bright core of the highlight is this fraction of the band's half width, so it widens
+# with the band
+_CORE_RATIO: Final[float] = 4.0 / 20.0
 # The sweep starts this far into the artwork and ends this far from its far edge, so the
 # first and last frames already carry a visible highlight. An animated WebP encoder folds
 # frames it cannot tell apart into their neighbour, and a fade-in from nothing produces
 # such frames: the sweep would lose animation time. The sine envelope still fades the
 # highlight in and out, just not all the way to nothing.
-_SWEEP_START = 0.10
-_SWEEP_END = 0.95
+_SWEEP_START: Final[float] = 0.10
+_SWEEP_END: Final[float] = 0.95
 
 
-def build(image: Image.Image) -> tuple[list[Image.Image], list[int]]:
+def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     """
-    Build the frames of one shine loop for an artwork image.
+    Build the frames of one shine loop.
 
-    :param image: The 64x64 artwork to sweep the highlight across.
-    :returns: The plain artwork followed by the sweeping frames, and how long every
-        frame stays on screen in milliseconds.
+    :param artwork: The artwork, of any size; it is fitted to the artwork size.
+    :param params: The parameters of the animation.
+    :returns: The plain artwork followed by the sweeping frames.
     """
-    size = image.size
-    offsets = _sweep_offsets(size)
-    start = min(offsets)
-    span = max(offsets) - start + 2 * _BAND_HALF_WIDTH
-    white = Image.new("RGB", size, (255, 255, 255))
-    frames = [image.copy()]
-    for index in range(SWEEP_FRAMES):
-        progress = (index + 1) / (SWEEP_FRAMES + 1)
+    image = fit_artwork(artwork, ARTWORK_SIZE)
+    sweep = _Sweep(image, params[SIZE])
+    frames = motion_frames(params)
+    return loop_frames(
+        image.copy(), [sweep.frame(index, frames) for index in range(frames)], params
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Sweep:
+    """The highlight band sweeping across one artwork, and how it is drawn."""
+
+    image: Image.Image
+    half_width: float
+
+    @property
+    def core_width(self) -> float:
+        """Return the half width of the band's brighter core, in pixels."""
+        return self.half_width * _CORE_RATIO
+
+    @property
+    def offsets(self) -> tuple[float, ...]:
+        """Return how far every pixel of the artwork lies along the sweep axis."""
+        size = self.image.size
+        return tuple(x * _NORMAL_X + y * _NORMAL_Y for y in range(size[1]) for x in range(size[0]))
+
+    def frame(self, index: int, frames: int) -> Image.Image:
+        """
+        Draw one frame of the sweep.
+
+        :param index: Which frame of the sweep to draw.
+        :param frames: How many frames the sweep is cut into.
+        """
+        progress = (index + 1) / (frames + 1)
         position = _SWEEP_START + (_SWEEP_END - _SWEEP_START) * progress
-        center = start - _BAND_HALF_WIDTH + span * position
-        mask = Image.new("L", size)
-        mask.putdata(_mask_values(offsets, center, math.sin(math.pi * progress)))
-        frames.append(Image.composite(white, image, mask))
-    return frames, [REST_MS, *([SWEEP_FRAME_MS] * SWEEP_FRAMES)]
+        offsets = self.offsets
+        start = min(offsets)
+        span = max(offsets) - start + 2 * self.half_width
+        center = start - self.half_width + span * position
+        mask = Image.new("L", self.image.size)
+        mask.putdata(self._mask_values(offsets, center, math.sin(math.pi * progress)))
+        white = Image.new("RGB", self.image.size, (255, 255, 255))
+        return Image.composite(white, self.image, mask)
 
-
-def _sweep_offsets(size: tuple[int, int]) -> tuple[float, ...]:
-    """Return how far every pixel lies along the axis the highlight sweeps on."""
-    return tuple(x * _NORMAL_X + y * _NORMAL_Y for y in range(size[1]) for x in range(size[0]))
-
-
-def _mask_values(offsets: tuple[float, ...], center: float, amplitude: float) -> list[int]:
-    """Return the alpha of every pixel of a highlight band centered across the artwork."""
-    peak = amplitude * 255
-    values = []
-    for offset in offsets:
-        distance = abs(offset - center)
-        if distance >= _BAND_HALF_WIDTH:
-            values.append(0)
-            continue
-        band = _BAND_PEAK * (0.5 + 0.5 * math.cos(math.pi * distance / _BAND_HALF_WIDTH))
-        core = _CORE_PEAK * math.exp(-((distance / _CORE_WIDTH) ** 2))
-        values.append(round(min(1.0, band + core) * peak))
-    return values
+    def _mask_values(
+        self, offsets: tuple[float, ...], center: float, amplitude: float
+    ) -> list[int]:
+        """Return the alpha of every pixel of the highlight band across the artwork."""
+        peak = amplitude * 255
+        values = []
+        for offset in offsets:
+            distance = abs(offset - center)
+            if distance >= self.half_width:
+                values.append(0)
+                continue
+            soft = _BAND_PEAK * (0.5 + 0.5 * math.cos(math.pi * distance / self.half_width))
+            core = _CORE_PEAK * math.exp(-((distance / self.core_width) ** 2))
+            values.append(round(min(1.0, soft + core) * peak))
+        return values

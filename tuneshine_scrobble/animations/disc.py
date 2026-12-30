@@ -7,15 +7,36 @@ from typing import Final
 
 from PIL import Image, ImageDraw
 
+from .parameters import (
+    ARTWORK_SIZE,
+    FRAME_MS,
+    LOOP_MS,
+    MOTION_MS,
+    Parameters,
+    Setting,
+    fit_artwork,
+    motion_frames,
+)
+
 # the config value that selects this animation
 NAME: Final[str] = "disc"
 
 # One slow revolution per loop: the artwork turns clockwise, so it reads as a record on a
 # player rather than a spinning top. The turn is cut finely enough that every step is a
 # fraction of a degree at this size, so the rotation reads as one continuous motion.
-LOOP_MS: Final[int] = 10000
-FRAMES: Final[int] = 100
-FRAME_MS: Final[int] = LOOP_MS // FRAMES
+DEFAULTS: Final[Parameters] = {
+    LOOP_MS: 10000,
+    # the turn takes the whole loop; the disc never rests
+    MOTION_MS: 10000,
+    # one turn is cut into LOOP_MS / FRAME_MS = 100 frames, a 3.6 degree step each, so the
+    # rotation reads as one continuous motion rather than a series of jumps
+    FRAME_MS: 100,
+}
+
+# the parameters a user may tune, and the range each may take
+SETTINGS: Final[dict[str, Setting]] = {
+    LOOP_MS: Setting(minimum=4000, maximum=30000, step=500, integer=True),
+}
 
 # The artwork fills a disc the size of a CD, with the CD's centre hole scaled to match: a
 # 120 mm disc has a 15 mm hole.
@@ -30,37 +51,40 @@ _SUPERSAMPLE: Final[int] = 4
 _SHEEN_PEAK: Final[float] = 0.10
 
 
-def build(image: Image.Image) -> tuple[list[Image.Image], list[int]]:
+def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     """
-    Build the frames of one rotating disc loop for an artwork image.
+    Build the frames of one rotating disc loop.
 
-    :param image: The 64x64 artwork to put on the disc.
-    :returns: Every frame of one revolution, and how long each stays on screen.
+    :param artwork: The artwork, of any size; it is fitted to the artwork size.
+    :param params: The parameters of the animation.
+    :returns: Every frame of one revolution.
     """
+    image = fit_artwork(artwork, ARTWORK_SIZE)
     size = image.size
     scale = _SUPERSAMPLE
     big_size = (size[0] * scale, size[1] * scale)
     # the disc spans the whole artwork, so its radius is half the artwork's width
     radius = size[0] / 2
     hole_radius = radius * HOLE_DIAMETER_MM / DISC_DIAMETER_MM
-    artwork = image.resize(big_size, Image.Resampling.LANCZOS)
+    scaled = image.resize(big_size, Image.Resampling.LANCZOS)
     mask = _disc_mask(big_size, radius * scale, hole_radius * scale)
     sheen = _sheen_mask(big_size, radius * scale, size[1] * scale / 2)
     black = Image.new("RGB", big_size, (0, 0, 0))
     white = Image.new("RGB", big_size, (255, 255, 255))
     center = (big_size[0] / 2, big_size[1] / 2)
 
-    frames = []
-    for index in range(FRAMES):
-        turned = artwork.rotate(
-            -360 * index / FRAMES,  # negative turns clockwise, as a record does
+    frames = motion_frames(params)
+    turn: list[Image.Image] = []
+    for index in range(frames):
+        turned = scaled.rotate(
+            -360 * index / frames,  # negative turns clockwise, as a record does
             resample=Image.Resampling.BICUBIC,
             center=center,
         )
         disc = Image.composite(turned, black, mask)
         disc = Image.composite(white, disc, sheen)
-        frames.append(disc.resize(size, Image.Resampling.LANCZOS))
-    return frames, [FRAME_MS] * FRAMES
+        turn.append(disc.resize(size, Image.Resampling.LANCZOS))
+    return turn
 
 
 def _disc_mask(size: tuple[int, int], radius: float, hole_radius: float) -> Image.Image:

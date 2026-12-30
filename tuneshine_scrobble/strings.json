@@ -22,6 +22,50 @@
         "pan": "Slow pan",
         "snow": "Snowfall"
       }
+    },
+    "animation_shine_loop_ms": {
+      "label": "Shine: loop interval",
+      "description": "How long one whole shine loop lasts, in milliseconds. The sweep and the still hold before it share this time."
+    },
+    "animation_shine_motion_ms": {
+      "label": "Shine: sweep duration",
+      "description": "How long the highlight takes to cross the artwork, in milliseconds. The rest of the loop holds the artwork still."
+    },
+    "animation_shine_size": {
+      "label": "Shine: highlight width",
+      "description": "Half the width of the highlight band across the artwork, in pixels of the 64-pixel image."
+    },
+    "animation_disc_loop_ms": {
+      "label": "Disc: rotation period",
+      "description": "How long one full turn of the disc takes, in milliseconds."
+    },
+    "animation_focus_loop_ms": {
+      "label": "Focus: loop length",
+      "description": "How long one whole focus loop lasts, in milliseconds."
+    },
+    "animation_focus_motion_ms": {
+      "label": "Focus: focus hunt duration",
+      "description": "How long the lens hunts for focus at the end of each loop, in milliseconds."
+    },
+    "animation_focus_size": {
+      "label": "Focus: blur depth",
+      "description": "How far the artwork drifts out of focus, as a blur radius in pixels of the 64-pixel image."
+    },
+    "animation_pan_loop_ms": {
+      "label": "Pan: lap length",
+      "description": "How long one full lap of the view around the artwork takes, in milliseconds."
+    },
+    "animation_pan_zoom": {
+      "label": "Pan: zoom",
+      "description": "How far the artwork is enlarged before the view looks at it. Higher values zoom in more."
+    },
+    "animation_snow_size": {
+      "label": "Snowfall: flake size",
+      "description": "The radius of the largest snowflake, in pixels of the 64-pixel image."
+    },
+    "animation_snow_count": {
+      "label": "Snowfall: flake count",
+      "description": "How many snowflakes fall across the artwork."
     }
   }
 }

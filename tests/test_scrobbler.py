@@ -48,6 +48,7 @@ from tuneshine_scrobble.animations.parameters import (
 )
 from tuneshine_scrobble.api import TuneshineApiError, TuneshineDevice
 from tuneshine_scrobble.images import (
+    ANIMATION_BUDGET,
     TuneshineImageError,
     encode_tuneshine_webp,
     get_album_colors,
@@ -575,6 +576,12 @@ def _webp_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
     return chunks
 
 
+def _assert_close(actual: Image.Image, expected: Image.Image, tolerance: int = 2) -> None:
+    """Assert two images match to within a small per-channel tolerance."""
+    different = max(abs(a - b) for a, b in zip(actual.tobytes(), expected.tobytes(), strict=True))
+    assert different <= tolerance, f"images differ by up to {different} per channel"
+
+
 def _pixel(image: Image.Image, x: int, y: int) -> tuple[int, int, int]:
     """Return one RGB pixel of an image with its channels typed."""
     pixel = image.convert("RGB").getpixel((x, y))
@@ -633,7 +640,7 @@ def test_shine_animation_loops_the_artwork() -> None:
 
 
 def test_shine_animation_keeps_every_sweep_frame_after_encoding() -> None:
-    """All 20 sweep frames survive encoding as separate 40 ms frames."""
+    """Every sweep frame survives encoding as a separate frame of the sweep's frame time."""
     animated = encode_tuneshine_webp(_png_artwork(), animation="shine")
     durations = _animation_frame_durations(animated)
 
@@ -696,8 +703,10 @@ def test_shine_animation_starts_on_the_plain_artwork() -> None:
     still = encode_tuneshine_webp(_png_artwork(artwork))
     animated = encode_tuneshine_webp(_png_artwork(artwork), animation="shine")
 
+    # the loop is encoded at the quality its own budget allows, so its opening frame
+    # matches the still to within the loss of one encode, not necessarily pixel for pixel
     with Image.open(BytesIO(still)) as still_image, Image.open(BytesIO(animated)) as loop_image:
-        assert loop_image.convert("RGB").tobytes() == still_image.convert("RGB").tobytes()
+        _assert_close(loop_image.convert("RGB"), still_image.convert("RGB"))
 
 
 def test_shine_animation_brightens_the_artwork_it_sweeps_across() -> None:
@@ -854,7 +863,7 @@ def test_shine_settings_tune_loop_sweep_and_width() -> None:
     assert sum(durations) == 16000
     assert sum(durations[1:]) == 1200
     assert durations[0] == 16000 - 1200
-    assert durations[1] == 40
+    assert durations[1] == SHINE_FRAME_MS
     # the narrower band changes far fewer pixels on its busiest frame than the default
     default = encode_tuneshine_webp(_pattern_artwork(), animation="shine")
     assert _swept_pixels(tuned_data) < _swept_pixels(default)
@@ -1007,3 +1016,42 @@ def test_snow_layout_is_stable() -> None:
     first = snow_animation._make_flakes(64, 64, 28, 1.15)
     second = snow_animation._make_flakes(64, 64, 28, 1.15)
     assert first == second
+
+
+def test_smooth_animations_play_at_thirty_frames_a_second_or_more() -> None:
+    """Shine, disc, focus and pan play smoothly: 30 to 60 frames a second."""
+    for name in ("shine", "disc", "focus", "pan"):
+        data = encode_tuneshine_webp(_pattern_artwork(), animation=name)
+        durations = _animation_frame_durations(data)
+        moving = durations[1:] if name in {"shine", "focus"} else durations
+        assert moving, f"{name} has no moving frames"
+        frame_ms = sorted(moving)[len(moving) // 2]
+        frames_per_second = 1000 / frame_ms
+        assert frames_per_second >= 30, f"{name} plays at only {frames_per_second:.1f} fps"
+        assert frames_per_second <= 60, f"{name} plays at {frames_per_second:.1f} fps"
+
+
+def test_animation_with_a_lot_of_detail_still_fits_the_device_limit() -> None:
+    """A noisy artwork is compressed to fit, even at the finer frame rate."""
+    # a hash-like spread over every pixel: as detailed as artwork can get
+    noise = Image.new("RGB", (256, 256))
+    noise.putdata(
+        [
+            ((index * 73) % 251, (index * 131) % 241, (index * 197) % 239)
+            for index in range(256 * 256)
+        ]
+    )
+    buffer = BytesIO()
+    noise.save(buffer, format="PNG")
+
+    for name in ("disc", "pan"):
+        data = encode_tuneshine_webp(buffer.getvalue(), animation=name)
+        assert len(data) <= ANIMATION_BUDGET, f"{name} is too large: {len(data)} bytes"
+        # the loop still lasts the full ten seconds
+        assert sum(_animation_frame_durations(data)) == 10000
+
+
+def test_animation_budget_is_well_inside_the_device_limit() -> None:
+    """An animation aims well under the device's 768 kB: the display cannot show more."""
+    assert ANIMATION_BUDGET <= 256 * 1024
+    assert ANIMATION_BUDGET < 768 * 1024

@@ -28,9 +28,9 @@ DEFAULTS: Final[Parameters] = {
     LOOP_MS: 10000,
     # the turn takes the whole loop; the disc never rests
     MOTION_MS: 10000,
-    # one turn is cut into LOOP_MS / FRAME_MS = 100 frames, a 3.6 degree step each, so the
-    # rotation reads as one continuous motion rather than a series of jumps
-    FRAME_MS: 100,
+    # one turn is cut into LOOP_MS / FRAME_MS = 312 frames, a 1.15 degree step each at a
+    # little over 31 frames a second, so the rotation reads as one continuous motion
+    FRAME_MS: 32,
 }
 
 # the parameters a user may tune, and the range each may take
@@ -78,7 +78,9 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     for index in range(frames):
         turned = scaled.rotate(
             -360 * index / frames,  # negative turns clockwise, as a record does
-            resample=Image.Resampling.BICUBIC,
+            # bilinear looks the same as bicubic at this size once the frame is shrunk
+            # back to 64 pixels, and turns more than twice as fast
+            resample=Image.Resampling.BILINEAR,
             center=center,
         )
         disc = Image.composite(turned, black, mask)

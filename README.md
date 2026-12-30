@@ -93,10 +93,10 @@ seconds:
 
 - **None (still artwork)**: the default, a single 64x64 WebP frame.
 - **Shine sweep**: a wide soft white band with a brighter core at about 75 degrees from horizontal
-  sweeps across the artwork in 20 frames over 0.8 seconds, then rests for about nine seconds
+  sweeps across the artwork in 25 frames over 0.8 seconds, then rests for about nine seconds
   before sweeping again (10 s loop).
 - **Rotating disc**: the artwork is cropped to a disc on black and turns once like a record on a
-  player, in 100 frames so the turn stays smooth, with the CD's centre hole cut out (15 mm on a
+  player, in 312 frames so the turn stays smooth, with the CD's centre hole cut out (15 mm on a
   120 mm disc) (10 s loop).
 - **Camera focus**: the artwork stays sharp for nine seconds, then the lens hunts for focus for
   three seconds: the view blurs while zooming in about 6 % and then comes back sharp, like a
@@ -114,14 +114,16 @@ defaults:
 |---|---|---|---|---|---|---|
 | loop interval (`loop_ms`) | how long one loop lasts | 10000 ms | 10000 ms | 12000 ms | 10000 ms | 10000 ms |
 | motion duration (`motion_ms`) | how long the moving part lasts; the rest holds the artwork still | 800 ms | 10000 ms | 3000 ms | 10000 ms | 10000 ms |
-| frame time (`frame_ms`) | how long one frame stays on screen | 40 ms | 100 ms | 50 ms | 100 ms | 100 ms |
+| frame time (`frame_ms`) | how long one frame stays on screen | 32 ms | 32 ms | 32 ms | 32 ms | 100 ms |
 | effect size (`size`) | the width of the highlight, the blur depth or the widest flake, in pixels | 20 px | - | 2.6 px | - | 1.15 px |
 | zoom (`zoom`) | how far the view is enlarged before it looks at the artwork | - | - | 1.06x | 1.7x | - |
 | flake count (`count`) | how many flakes fall | - | - | - | - | 28 |
 
-The frame time is not offered as a setting: it decides how many frames a loop is cut into, and
-changing it breaks the loop's timing. The shine's 75 degree sweep angle and the disc's CD-scaled
-centre hole are fixed for the same reason.
+Shine, disc, focus and pan run at a little over 31 frames a second (32 ms a frame), so their
+motion reads as one continuous movement; the snowfall moves slowly enough that 10 frames a second
+is smooth. The frame time is not offered as a setting: it decides how many frames a loop is cut
+into, and changing it breaks the loop's timing. The shine's 75 degree sweep angle and the disc's
+CD-scaled centre hole are fixed for the same reason.
 
 The parameters that can be tuned appear under the advanced options of the plugin, each shown only
 while its animation is selected. A value outside the offered range is held inside it:
@@ -142,9 +144,14 @@ while its animation is selected. A value outside the offered range is held insid
 
 The animation is baked into the uploaded image, so every track gets the same effect and the
 animation starts over on each track change. An animated WebP is larger than a still one (from about
-10 kB for the shine sweep to about 100 kB for the snowfall, depending on the artwork) but well
-under the device's 768 kB limit, and the device needs no further requests to keep it playing. The
-album-placeholder glyph that is drawn for tracks without artwork gets the same animation.
+25 kB for the shine sweep to about 200 kB for the disc and pan at the finer frame rate, depending
+on the artwork) but well under the device's 768 kB limit, and the device needs no further requests
+to keep it playing. The Tuneshine's display shows a narrower colour range than the WebP file keeps,
+so the fine detail an animation could carry would not reach the screen; an animation is therefore
+encoded at the best quality that comes inside a 200 kB budget, and a very detailed artwork is
+encoded at a lower quality to fit it. If even that is not enough every other frame is dropped, so
+an animation always fits the device. The album-placeholder glyph that is drawn for tracks without
+artwork gets the same animation.
 
 Animations that zoom or turn the artwork (disc, pan, focus) sample the artwork at 256 pixels and
 shrink each frame to the 64-pixel output, so the motion is cut from real detail instead of an

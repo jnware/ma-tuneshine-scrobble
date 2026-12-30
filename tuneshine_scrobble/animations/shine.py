@@ -33,8 +33,9 @@ DEFAULTS: Final[Parameters] = {
     LOOP_MS: 10000,
     # how long the sweep itself takes; the rest of the loop holds the artwork still
     MOTION_MS: 800,
-    # how long one sweeping frame stays on screen; the sweep is cut into this many frames
-    FRAME_MS: 40,
+    # how long one sweeping frame stays on screen; the sweep is cut into 25 frames of
+    # 32 ms, a little over 31 frames a second, so the highlight glides across
+    FRAME_MS: 32,
     # half the width of the highlight band across its sweep, in pixels of the artwork
     SIZE: 20,
 }

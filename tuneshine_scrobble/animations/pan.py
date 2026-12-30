@@ -28,9 +28,10 @@ DEFAULTS: Final[Parameters] = {
     LOOP_MS: 10000,
     # the lap takes the whole loop; the view never rests
     MOTION_MS: 10000,
-    # As with the disc, a fine cut keeps the motion continuous: 100 frames of 100 ms give
-    # a 3.6 degree step around the circle, so the view glides instead of jumping.
-    FRAME_MS: 100,
+    # As with the disc, a fine cut keeps the motion continuous: 312 frames of 32 ms give
+    # a 1.15 degree step around the circle at a little over 31 frames a second, so the
+    # view glides instead of jumping.
+    FRAME_MS: 32,
     # The artwork is enlarged this far before the view looks at it, so the view is tighter
     # than the full cover and has room to travel. At the 64-pixel artwork size that makes
     # a 108-pixel image, with a 64-pixel view riding around its middle.

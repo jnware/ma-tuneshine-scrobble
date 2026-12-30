@@ -22,6 +22,15 @@ _MAX_COLOR_LIGHTNESS = 80
 _FOREGROUND_HUE_OFFSETS = tuple(0.28 + index * 0.04 for index in range(12))
 _STILL_ENCODE_METHOD = 6
 _ANIMATION_ENCODE_METHOD = 4
+# The device refuses an image over 768 kB, but its display shows a narrower colour range
+# than the WebP keeps: a bigger file would not look any better on the screen. Animations
+# therefore aim well inside the limit: the best of these qualities that fits the budget is
+# used, and an artwork detailed enough to overflow even the lowest has every other frame
+# dropped until it fits. The ladder stays fine, because a big jump down in quality makes
+# the encoder fold near-identical frames into one long hold.
+ANIMATION_BUDGET = 200 * 1024
+# from the best quality to the smallest, in steps of five
+_ANIMATION_QUALITIES: tuple[int, ...] = tuple(range(100, 4, -5))
 RGBColor = tuple[int, int, int]
 
 
@@ -88,21 +97,102 @@ def _encode_artwork(
     source = fit_artwork(artwork, SOURCE_SIZE)
     frames = known.builder(source, params)
     durations = frame_times(params)
-    output = BytesIO()
     try:
-        frames[0].save(
-            output,
-            format="WEBP",
-            save_all=True,
-            append_images=frames[1:],
-            duration=durations,
-            loop=0,
-            quality=90,
-            method=_ANIMATION_ENCODE_METHOD,
-        )
+        data = _encode_animation(frames, durations)
     except (OSError, ValueError) as err:
         raise TuneshineImageError(message) from err
+    return data
+
+
+def _encode_animation(frames: list[Image.Image], durations: list[int]) -> bytes:
+    """
+    Encode one loop as an animated WebP that fits the device's image budget.
+
+    The best quality that fits the budget is used. An artwork detailed enough to overflow
+    even the lowest quality has every other frame dropped (its time folded into the frame
+    kept before it, so the loop stays the same length) and the qualities are tried again,
+    until the animation fits.
+
+    :param frames: The frames of one loop, the first one shown first.
+    :param durations: How long each of those frames stays on screen, in milliseconds.
+    """
+    while True:
+        data = _encode_at_best_quality(frames, durations)
+        if len(data) <= ANIMATION_BUDGET or len(frames) <= 1:
+            return data
+        # every quality overflowed: drop every other frame and try the qualities again
+        frames, durations = _thin_frames(frames, durations)
+
+
+def _encode_at_best_quality(frames: list[Image.Image], durations: list[int]) -> bytes:
+    """
+    Encode one loop at the highest quality that comes within the animation budget.
+
+    An encode is expensive, so the ladder is searched in halves rather than walked from
+    best to worst: the encoded size grows with the quality, so the best fit is found in a
+    handful of encodes instead of one per rung.
+
+    :param frames: The frames of one loop.
+    :param durations: How long each of those frames stays on screen, in milliseconds.
+    """
+    low, high = 0, len(_ANIMATION_QUALITIES) - 1
+    best: bytes | None = None
+    while low <= high:
+        middle = (low + high) // 2
+        data = _encode_at_quality(frames, durations, _ANIMATION_QUALITIES[middle])
+        if len(data) <= ANIMATION_BUDGET:
+            best = data
+            high = middle - 1
+        else:
+            low = middle + 1
+    if best is None:
+        # every quality overflows: the lowest is the smallest this loop gets
+        best = _encode_at_quality(frames, durations, _ANIMATION_QUALITIES[-1])
+    return best
+
+
+def _encode_at_quality(frames: list[Image.Image], durations: list[int], quality: int) -> bytes:
+    """
+    Encode one loop as an animated WebP at the given quality.
+
+    :param frames: The frames of one loop.
+    :param durations: How long each of those frames stays on screen, in milliseconds.
+    :param quality: The WebP quality, from 0 (smallest) to 100 (best).
+    """
+    output = BytesIO()
+    frames[0].save(
+        output,
+        format="WEBP",
+        save_all=True,
+        append_images=frames[1:],
+        duration=durations,
+        loop=0,
+        quality=quality,
+        method=_ANIMATION_ENCODE_METHOD,
+    )
     return output.getvalue()
+
+
+def _thin_frames(
+    frames: list[Image.Image], durations: list[int]
+) -> tuple[list[Image.Image], list[int]]:
+    """
+    Return every other frame of a loop, its time folded into the frame kept before it.
+
+    The loop still lasts as long as before, and still starts on the same frame.
+
+    :param frames: The frames of one loop.
+    :param durations: How long each of those frames stays on screen, in milliseconds.
+    """
+    kept: list[Image.Image] = []
+    times: list[int] = []
+    for index, (frame, duration) in enumerate(zip(frames, durations, strict=True)):
+        if index % 2 == 0:
+            kept.append(frame)
+            times.append(duration)
+        elif times:
+            times[-1] += duration
+    return kept, times
 
 
 def get_album_colors(album: str | None, artist: str | None) -> tuple[RGBColor, RGBColor]:

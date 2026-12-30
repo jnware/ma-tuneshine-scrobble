@@ -30,7 +30,8 @@ DEFAULTS: Final[Parameters] = {
     LOOP_MS: 12000,
     # the hunt takes the last three seconds of the loop
     MOTION_MS: 3000,
-    FRAME_MS: 50,
+    # the hunt is cut into 94 frames of 31 to 32 ms, a little over 31 frames a second
+    FRAME_MS: 32,
     # the furthest the artwork drifts out of focus, as a blur radius in pixels at the
     # 64-pixel artwork size; deeper than about 3 and the artwork turns to blocks
     SIZE: 2.6,
@@ -38,6 +39,11 @@ DEFAULTS: Final[Parameters] = {
     # in, which, together with the blur, reads as the lens moving to find the focus
     ZOOM: 0.06,
 }
+
+# how far the turn at full blur is rounded off, as a fraction of the hunt's depth: enough
+# to soften the corner without slowing the hunt to a stop there
+_TURN_ROUNDING: Final[float] = 0.10
+
 
 # the parameters a user may tune, and the range each may take
 SETTINGS: Final[dict[str, Setting]] = {
@@ -62,13 +68,25 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     hunt = []
     for index in range(frames):
         progress = (index + 1) / (frames + 1)
-        # the depth of the hunt rises and falls once over the loop: a sine and a triangle
-        # blended so the turn at full blur is rounded but never stalls there, and the
-        # loop settles back on the artwork it started from
-        depth = 0.5 * (math.sin(math.pi * progress) + 1 - abs(2 * progress - 1))
+        depth = _hunt_depth(progress)
         frame = _zoom(image, 1 + zoom * depth) if zoom else image.copy()
         hunt.append(frame.filter(ImageFilter.GaussianBlur(blur * depth)))
     return loop_frames(image.copy(), hunt, params)
+
+
+def _hunt_depth(progress: float) -> float:
+    """
+    Return how far out of focus the lens is part way through the hunt, from 0 to 1.
+
+    The lens slews out at a steady speed and comes back, like a focus motor, with the
+    turnaround rounded off rather than a hard corner. A smooth ease in and out would
+    stand still at full blur for several frames, which the encoder then folds into one
+    long hold: the picture would freeze rather than keep hunting.
+
+    :param progress: How far through the hunt, from 0 (in focus) to 1 (in focus again).
+    """
+    triangle = 1 - abs(2 * progress - 1)
+    return triangle - _TURN_ROUNDING * math.sin(math.pi * triangle) ** 4
 
 
 def _zoom(image: Image.Image, scale: float) -> Image.Image:

@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
-from . import disc, focus, pan, shine, snow
+from . import disc, focus, pan, shine, snow, zoom
 from .parameters import ARTWORK_SIZE, Setting
 
 if TYPE_CHECKING:
@@ -41,7 +41,7 @@ ANIMATIONS: Final[dict[str, Animation]] = {
         defaults=module.DEFAULTS,
         settings=module.SETTINGS,
     )
-    for module in (shine, disc, focus, pan, snow)
+    for module in (shine, disc, focus, pan, zoom, snow)
 }
 
 # the artwork animation choices, in the order the config entry offers them

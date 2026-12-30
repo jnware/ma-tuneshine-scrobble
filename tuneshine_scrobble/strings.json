@@ -20,6 +20,7 @@
         "disc": "Rotating disc",
         "focus": "Camera focus",
         "pan": "Slow pan",
+        "zoom": "Center zoom",
         "snow": "Snowfall"
       }
     },
@@ -62,6 +63,18 @@
     "animation_pan_zoom": {
       "label": "Pan: zoom",
       "description": "How far the artwork is enlarged before the view looks at it. Higher values zoom in more."
+    },
+    "animation_zoom_loop_ms": {
+      "label": "Zoom: loop length",
+      "description": "How long one whole zoom loop lasts, in milliseconds."
+    },
+    "animation_zoom_zoom": {
+      "label": "Zoom: depth",
+      "description": "How far the view is enlarged by the end of the loop. Higher values zoom in more."
+    },
+    "animation_zoom_size": {
+      "label": "Zoom: copy size",
+      "description": "The diameter of the small copy of the artwork when it first appears, in pixels of the 64-pixel image."
     },
     "animation_snow_size": {
       "label": "Snowfall: flake size",

@@ -105,6 +105,9 @@ seconds:
   camera lens moving to find the subject (12 s loop).
 - **Slow pan**: the artwork is zoomed in 1.7x and the view drifts once around it clockwise from the
   top, so the cover fills the frame and its middle stays in view (10 s loop).
+- **Center zoom**: the view zooms steadily into the middle of the artwork. Once it has doubled,
+  a tiny copy of the whole cover fades in at the centre and grows as the zoom carries on, until
+  it fills the frame again (10 s loop).
 - **Snowfall**: small soft flakes fall across the artwork, forever (10 s loop). Each flake
   has its own speed, size and brightness, and drifts and sways on its way down instead of
   dropping in a straight line.
@@ -112,20 +115,20 @@ seconds:
 Every animation is cut from the same small set of parameters, and each one states its own
 defaults:
 
-| Parameter | Meaning | Shine sweep | Rotating disc | Camera focus | Slow pan | Snowfall |
-|---|---|---|---|---|---|---|
-| loop interval (`loop_ms`) | how long one loop lasts | 10000 ms | 10000 ms | 12000 ms | 10000 ms | 10000 ms |
-| motion duration (`motion_ms`) | how long the moving part lasts; the rest holds the artwork still | 800 ms | 10000 ms | 3000 ms | 10000 ms | 10000 ms |
-| frame time (`frame_ms`) | how long one frame stays on screen | 32 ms | 32 ms | 32 ms | 32 ms | 100 ms |
-| effect size (`size`) | the width of the highlight, the blur depth or the widest flake, in pixels | 20 px | - | 2.6 px | - | 1.15 px |
-| zoom (`zoom`) | how far the view is enlarged before it looks at the artwork | - | - | 1.06x | 1.7x | - |
-| flake count (`count`) | how many flakes fall | - | - | - | - | 28 |
+| Parameter | Meaning | Shine sweep | Rotating disc | Camera focus | Slow pan | Center zoom | Snowfall |
+|---|---|---|---|---|---|---|---|
+| loop interval (`loop_ms`) | how long one loop lasts | 10000 ms | 10000 ms | 12000 ms | 10000 ms | 10000 ms | 10000 ms |
+| motion duration (`motion_ms`) | how long the moving part lasts; the rest holds the artwork still | 800 ms | 10000 ms | 3000 ms | 10000 ms | 10000 ms | 10000 ms |
+| frame time (`frame_ms`) | how long one frame stays on screen | 32 ms | 32 ms | 32 ms | 32 ms | 32 ms | 100 ms |
+| effect size (`size`) | the width of the highlight, the blur depth, the widest flake or the copy's first diameter, in pixels | 20 px | - | 2.6 px | - | 5 px | 1.15 px |
+| zoom (`zoom`) | how far the view is enlarged by the end of the loop, or before it looks at the artwork | - | - | 1.06x | 1.7x | 4x | - |
+| flake count (`count`) | how many flakes fall | - | - | - | - | - | 28 |
 
-Shine, disc, focus and pan run at a little over 31 frames a second (32 ms a frame), so their
+Shine, disc, focus, pan and zoom run at a little over 31 frames a second (32 ms a frame), so their
 motion reads as one continuous movement; the snowfall moves slowly enough that 10 frames a second
 is smooth. The frame time is not offered as a setting: it decides how many frames a loop is cut
-into, and changing it breaks the loop's timing. The shine's 75 degree sweep angle and the disc's
-CD-scaled centre hole are fixed for the same reason.
+into, and changing it breaks the loop's timing. The shine's 75 degree sweep angle, the disc's
+CD-scaled centre hole and the zoom's twice-in copy are fixed for the same reason.
 
 The parameters that can be tuned appear under the advanced options of the plugin, each shown only
 while its animation is selected. A value outside the offered range is held inside it:
@@ -141,6 +144,9 @@ while its animation is selected. A value outside the offered range is held insid
 | Focus: blur depth | 1 - 4 px | 0.1 px |
 | Pan: lap length | 4 - 30 s | 0.5 s |
 | Pan: zoom | 1 - 2x | 0.05x |
+| Zoom: loop length | 4 - 30 s | 0.5 s |
+| Zoom: depth | 2.5 - 8x | 0.25x |
+| Zoom: copy size | 2 - 12 px | 0.5 px |
 | Snowfall: flake size | 1 - 2 px | 0.05 px |
 | Snowfall: flake count | 8 - 60 | 1 |
 
@@ -153,7 +159,7 @@ budget, and a very detailed artwork is encoded at a lower quality to fit it. If 
 enough every other frame is dropped, so an animation always fits the device. The album-placeholder
 glyph that is drawn for tracks without artwork gets the same animation.
 
-Animations that zoom or turn the artwork (disc, pan, focus) sample the artwork at 256 pixels and
+Animations that zoom or turn the artwork (disc, pan, focus, zoom) sample the artwork at 256 pixels and
 shrink each frame to the 64-pixel output, so the motion is cut from real detail instead of an
 upscaled thumbnail.
 

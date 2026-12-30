@@ -37,6 +37,7 @@ from tuneshine_scrobble.animations import (
 from tuneshine_scrobble.animations import disc as disc_animation
 from tuneshine_scrobble.animations import pan as pan_animation
 from tuneshine_scrobble.animations import snow as snow_animation
+from tuneshine_scrobble.animations import zoom as zoom_animation
 from tuneshine_scrobble.animations.parameters import (
     COUNT,
     FRAME_MS,
@@ -883,6 +884,54 @@ def test_panning_starts_top_center_and_turns_clockwise() -> None:
     assert frames[0].tobytes() != frames[len(frames) // 4].tobytes()
 
 
+def test_zoom_animation_zooms_in_and_grows_a_copy_of_the_cover() -> None:
+    """The zoom closes in on the middle, and a tiny copy of the whole cover grows to fill it."""
+    frames = _frames(encode_tuneshine_webp(_pattern_artwork(), animation="zoom"))
+    assert len(frames) > 10
+    # every frame moves the picture on
+    steps = [
+        sum(abs(a - b) for a, b in zip(frames[i].tobytes(), frames[i + 1].tobytes(), strict=True))
+        for i in range(8)
+    ]
+    assert all(step > 0 for step in steps)
+    # the zoom starts on the whole artwork, and the copy ends on that same artwork, so the
+    # loop turns over on the frame it opened with; the built frames measure the cut itself,
+    # without the loss an encode adds to each frame
+    built = zoom_animation.build(
+        fit_artwork(Image.open(BytesIO(_pattern_artwork())).convert("RGB"), SOURCE_SIZE),
+        parameters_for("zoom"),
+    )
+    assert built[-1].tobytes() == built[0].tobytes()
+    # half way through the view is a tight crop of the middle, not the whole artwork
+    assert built[len(built) // 2 - 2].tobytes() != built[0].tobytes()
+
+
+def test_zoom_copy_appears_at_about_twice_the_zoom_and_grows() -> None:
+    """The copy fades in once the view is enlarged about twice, then grows as it zooms."""
+    # a black cover with a white border: the zoom into the middle shows only black, so
+    # any white on the frame can only be the tiny copy of the whole cover itself
+    artwork = Image.new("RGB", (64, 64), (0, 0, 0))
+    ImageDraw.Draw(artwork).rectangle((0, 0, 63, 63), outline=(255, 255, 255), width=4)
+    frames = zoom_animation.build(fit_artwork(artwork, SOURCE_SIZE), parameters_for("zoom"))
+    count = len(frames)
+    lit = [sum(1 for value in frame.convert("L").tobytes() if value > 60) for frame in frames]
+    # the zoom into the middle of the cover leaves nothing of it by the time it has doubled
+    assert lit[count // 4] == 0
+    assert lit[count // 2 - 2] == 0
+    # the copy shows just after that, and keeps growing until it fills the frame
+    spans = [_lit_extent(frame) for frame in frames[count // 2 :]]
+    assert spans[-1] > spans[count // 4] * 3
+    assert spans == sorted(spans)
+    assert spans[-1] >= 60
+
+
+def _lit_extent(image: Image.Image) -> int:
+    """Return how many pixels across an image its lit region reaches."""
+    lit = image.convert("L").point(lambda value: 255 if value > 60 else 0)
+    box = lit.getbbox()
+    return 0 if box is None else int(box[2] - box[0])
+
+
 def test_snowing_animation_keeps_moving() -> None:
     """The snowing animation keeps falling: every frame differs from the last."""
     data = encode_tuneshine_webp(_pattern_artwork(), animation="snow")
@@ -1065,8 +1114,8 @@ def test_snow_layout_is_stable() -> None:
 
 
 def test_smooth_animations_play_at_thirty_frames_a_second_or_more() -> None:
-    """Shine, disc, focus and pan play smoothly: 30 to 60 frames a second."""
-    for name in ("shine", "disc", "focus", "pan"):
+    """Shine, disc, focus, pan and zoom play smoothly: 30 to 60 frames a second."""
+    for name in ("shine", "disc", "focus", "pan", "zoom"):
         data = encode_tuneshine_webp(_pattern_artwork(), animation=name)
         durations = _animation_frame_durations(data)
         moving = durations[1:] if name in {"shine", "focus"} else durations

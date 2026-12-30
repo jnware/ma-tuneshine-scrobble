@@ -103,7 +103,9 @@ seconds:
   camera lens moving to find the subject (12 s loop).
 - **Slow pan**: the artwork is zoomed in 1.7x and the view drifts once around it clockwise from the
   top, so the cover fills the frame and its middle stays in view (10 s loop).
-- **Snowfall**: small soft flakes fall across the artwork, forever (10 s loop).
+- **Snowfall**: small soft flakes fall across the artwork, forever (10 s loop). Each flake
+  has its own speed, size and brightness, and drifts and sways on its way down instead of
+  dropping in a straight line.
 
 Every animation is cut from the same small set of parameters, and each one states its own
 defaults:

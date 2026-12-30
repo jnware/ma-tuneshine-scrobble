@@ -36,7 +36,9 @@ from tuneshine_scrobble.animations import (
 )
 from tuneshine_scrobble.animations import disc as disc_animation
 from tuneshine_scrobble.animations import pan as pan_animation
+from tuneshine_scrobble.animations import snow as snow_animation
 from tuneshine_scrobble.animations.parameters import (
+    COUNT,
     FRAME_MS,
     LOOP_MS,
     MOTION_MS,
@@ -959,3 +961,49 @@ async def test_tuned_animation_setting_reaches_the_encoded_artwork() -> None:
 
     # the tuned 15 second loop is what the device receives, not the 10 second default
     assert sum(_animation_frame_durations(device.images[0])) == 15000
+
+
+def test_snowflakes_are_spread_out_not_clumped() -> None:
+    """The snow layout is scattered over the frame instead of stacking on lines."""
+    flakes = snow_animation._make_flakes(
+        64, 64, int(snow_animation.DEFAULTS[COUNT]), snow_animation.DEFAULTS[SIZE]
+    )
+    # no two flakes start at the same column or row, so the layout never lines them up
+    columns = [round(flake.start_x) for flake in flakes]
+    rows = [round(flake.start_y * 64) for flake in flakes]
+    # the jittered grid keeps the flakes apart: almost every column and row holds one
+    assert len(set(columns)) >= len(columns) - 2
+    assert len(set(rows)) >= len(rows) - 2
+    # and the flakes are spread over the whole width
+    assert max(columns) - min(columns) > 40
+
+
+def test_snowflakes_wander_instead_of_falling_straight() -> None:
+    """Every flake moves sideways as it falls, and its path is not a straight line."""
+    flakes = snow_animation._make_flakes(64, 64, 28, 1.15)
+    straight = 0
+    for flake in flakes:
+        xs = [snow_animation._flake_position(64, 64, flake, step / 100)[0] for step in range(100)]
+        # the flake's sideways travel is continuous and wraps, so compare the range
+        # across the loop instead of endpoints that may straddle the wrap edge
+        span = max(xs) - min(xs)
+        if span < 2:
+            straight += 1
+    assert straight == 0, "some flakes fall in a perfectly straight line"
+
+
+def test_snow_loop_closes_on_a_whole_number_of_falls() -> None:
+    """Each flake returns to the spot it started at when the loop repeats."""
+    for flake in snow_animation._make_flakes(64, 64, 28, 1.15):
+        start = snow_animation._flake_position(64, 64, flake, 0.0)
+        end = snow_animation._flake_position(64, 64, flake, 1.0)
+        assert end[0] == pytest.approx(start[0], abs=1e-6)
+        assert end[1] == pytest.approx(start[1], abs=1e-6)
+        assert end[2] == pytest.approx(start[2], abs=1e-6)
+
+
+def test_snow_layout_is_stable() -> None:
+    """The same artwork always gets the same snowfall, so the cache can hold on to it."""
+    first = snow_animation._make_flakes(64, 64, 28, 1.15)
+    second = snow_animation._make_flakes(64, 64, 28, 1.15)
+    assert first == second

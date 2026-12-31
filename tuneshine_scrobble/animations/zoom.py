@@ -11,13 +11,14 @@ from .parameters import (
     ARTWORK_SIZE,
     FRAME_MS,
     LOOP_MS,
-    MOTION_MS,
+    REST_MS,
     SIZE,
     SOURCE_SIZE,
     ZOOM,
     Parameters,
     Setting,
     fit_artwork,
+    loop_frames,
     motion_frames,
 )
 
@@ -26,11 +27,12 @@ NAME: Final[str] = "zoom"
 
 # One loop zooms steadily into the middle of the artwork. Once the view has been enlarged
 # about twice, a tiny copy of the whole cover fades in at the centre and grows as the zoom
-# carries on, until it fills the frame again and the loop starts over on the plain artwork.
+# carries on, until it fills the frame again and the loop rests on the plain artwork before
+# it starts over.
 DEFAULTS: Final[Parameters] = {
     LOOP_MS: 10000,
-    # the zoom takes the whole loop; the view never rests
-    MOTION_MS: 10000,
+    # the loop rests on the full artwork, at the start, for this long; 0 zooms without pausing
+    REST_MS: 0,
     # a fine cut keeps the motion continuous: 312 frames of 32 ms, a little over 31 frames
     # a second, so the zoom glides instead of jumping
     FRAME_MS: 32,
@@ -44,6 +46,7 @@ DEFAULTS: Final[Parameters] = {
 # the parameters a user may tune, and the range each may take
 SETTINGS: Final[dict[str, Setting]] = {
     LOOP_MS: Setting(minimum=4000, maximum=30000, step=500, integer=True),
+    REST_MS: Setting(minimum=0, maximum=10000, step=250, integer=True),
     ZOOM: Setting(minimum=2.5, maximum=8.0, step=0.25),
     SIZE: Setting(minimum=2.0, maximum=12.0, step=0.5),
 }
@@ -83,9 +86,9 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     dot_ratio = params[SIZE] / view
 
     frames = motion_frames(params)
-    loop: list[Image.Image] = []
+    motion: list[Image.Image] = []
     for index in range(frames):
-        # the loop runs from no zoom to the full zoom, so it opens on the plain artwork
+        # the moving part runs from no zoom to the full zoom, so it opens on the plain artwork
         # and closes on the copy at full size, which is that same artwork again
         progress = index / max(1, frames - 1)
         half = source_size / (2 * zoom**progress)
@@ -96,8 +99,10 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
         )
         if progress >= appears_at:
             frame = _with_dot(frame, source, progress, appears_at, dot_ratio)
-        loop.append(frame.resize((view, view), Image.Resampling.LANCZOS))
-    return loop
+        motion.append(frame.resize((view, view), Image.Resampling.LANCZOS))
+    # a loop that rests holds the full artwork still, which is the frame it opens with and
+    # the frame the moving part closes on
+    return loop_frames(motion[0], motion, params)
 
 
 def _with_dot(

@@ -193,3 +193,72 @@ async def test_clear_track_sends_delete_image() -> None:
         await device.clear_track()
 
     assert methods == ["DELETE"]
+
+
+async def test_playing_uri_reads_the_item_the_device_shows() -> None:
+    """The device's own status names the item it is showing, when it serves its own image."""
+    state: dict[str, object] = {
+        "hardwareId": "aa:bb:cc:dd:ee:ff",
+        "imageSource": "local",
+        "localMetadata": {"itemId": "library://track/1"},
+    }
+
+    async def handle_get_state(request: web.Request) -> web.Response:
+        del request
+        return web.json_response(state)
+
+    app = web.Application()
+    app.router.add_get("/state", handle_get_state)
+
+    async with TestServer(app) as server, ClientSession() as session:
+        device = TuneshineDevice(session, str(server.make_url("/")))
+        assert await device.playing_uri() == "library://track/1"
+
+        # an image that did not come from the local API is not a track this plugin sent
+        state["imageSource"] = "remote"
+        assert await device.playing_uri() is None
+
+        # nor is a device showing its startup splash or idle image, with no metadata
+        state["imageSource"] = "system"
+        assert await device.playing_uri() is None
+        state["imageSource"] = "local"
+        state["localMetadata"] = None
+        assert await device.playing_uri() is None
+
+
+async def test_playing_uri_is_unknown_when_the_device_does_not_answer() -> None:
+    """A device that cannot be asked reports no item rather than the last one it had."""
+
+    async def handle_get_state(request: web.Request) -> web.Response:
+        del request
+        return web.Response(status=500, text="busy")
+
+    app = web.Application()
+    app.router.add_get("/state", handle_get_state)
+
+    async with TestServer(app) as server, ClientSession() as session:
+        device = TuneshineDevice(session, str(server.make_url("/")))
+        assert await device.playing_uri() is None
+
+
+async def test_playing_uri_does_not_retry_a_busy_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The state look never waits on a busy device: it only decides whether to send."""
+    calls = 0
+
+    async def handle_get_state(request: web.Request) -> web.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return web.Response(status=408, text="Server closed this connection")
+
+    app = web.Application()
+    app.router.add_get("/state", handle_get_state)
+    monkeypatch.setattr("tuneshine_scrobble.api.RETRY_DELAYS", (0.0,))
+
+    async with TestServer(app) as server, ClientSession() as session:
+        device = TuneshineDevice(session, str(server.make_url("/")))
+        assert await device.playing_uri() is None
+
+    assert calls == 1

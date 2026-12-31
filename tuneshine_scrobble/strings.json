@@ -68,6 +68,10 @@
       "label": "Zoom: loop length",
       "description": "How long one whole zoom loop lasts, in milliseconds."
     },
+    "animation_zoom_rest_ms": {
+      "label": "Zoom: rest between zooms",
+      "description": "How long each loop rests on the full artwork before zooming in again, in milliseconds. The zoom takes the rest of the loop; 0 zooms without pausing."
+    },
     "animation_zoom_zoom": {
       "label": "Zoom: depth",
       "description": "How far the view is enlarged by the end of the loop. Higher values zoom in more."

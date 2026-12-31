@@ -20,6 +20,8 @@ Once installed, add it as a music source under **Settings > Music sources**.
 - Validates each device's `/openapi.json` and `/state` before adding it as a target.
 - On track start, crops and encodes the artwork as a 64x64 WebP with Music Assistant's thumbnail
   cache, and uploads the image bytes with the track metadata to `POST /image`.
+- A display is updated once per track. The device's own `/state` is checked first: a track the
+  device already shows is neither generated nor uploaded again.
 - Clears the display with `DELETE /image` a short moment after playback stops, so the Tuneshine
   returns to its idle image. The short delay lets the next track take over the display first: a
   track change moves straight from artwork to artwork, and a pause followed by a resume keeps the
@@ -77,10 +79,19 @@ later, or that was not ready when the plugin loaded, is picked up without anothe
 check runs for mDNS: a device the network knows about but that did not answer when the plugin
 loaded is tried again, instead of waiting for its mDNS record to expire.
 
-A display is updated once per track. A device that is momentarily busy - it answers HTTP 408 or
+A display is updated once per track. The device's own `/state` is checked first, so a track it
+already shows is neither generated nor uploaded again: a second report of the same track costs one
+short request, not a whole animation. That look is given only a few seconds and is not retried,
+so a device slow to answer never holds the artwork back; a device that cannot be asked is sent
+the track as usual. A device that is momentarily busy - it answers HTTP 408 or
 closes the connection while it decodes an image - is asked again, twice, with a growing pause
 before the update is given up on for that track. A device that mDNS reports gone but that still
 answers when asked directly is kept: a lost mDNS record does not take a working display away.
+
+With debug logging on, the plugin logs what each track cost end to end: how long the image took to
+generate, how long it took to upload to each device, how big the image is, and how long passed
+between the playback report and the device taking the update. The logs carry no track or device
+details beyond the device's name.
 
 ## Artwork animations
 
@@ -107,7 +118,8 @@ seconds:
   top, so the cover fills the frame and its middle stays in view (10 s loop).
 - **Center zoom**: the view zooms steadily into the middle of the artwork. Once it has doubled,
   a tiny copy of the whole cover fades in at the centre and grows as the zoom carries on, until
-  it fills the frame again (10 s loop).
+  it fills the frame again (10 s loop). By default the loop turns over without pausing; a rest
+  can hold the full artwork still between zooms.
 - **Snowfall**: small soft flakes fall across the artwork, forever (10 s loop). Each flake
   has its own speed, size and brightness, and drifts and sways on its way down instead of
   dropping in a straight line.
@@ -118,11 +130,17 @@ defaults:
 | Parameter | Meaning | Shine sweep | Rotating disc | Camera focus | Slow pan | Center zoom | Snowfall |
 |---|---|---|---|---|---|---|---|
 | loop interval (`loop_ms`) | how long one loop lasts | 10000 ms | 10000 ms | 12000 ms | 10000 ms | 10000 ms | 10000 ms |
-| motion duration (`motion_ms`) | how long the moving part lasts; the rest holds the artwork still | 800 ms | 10000 ms | 3000 ms | 10000 ms | 10000 ms | 10000 ms |
+| motion duration (`motion_ms`) | how long the moving part lasts | 800 ms | 10000 ms | 3000 ms | 10000 ms | - | 10000 ms |
+| rest between moves (`rest_ms`) | how long the full artwork is held still between moves | - | - | - | - | 0 ms | - |
 | frame time (`frame_ms`) | how long one frame stays on screen | 32 ms | 32 ms | 32 ms | 32 ms | 32 ms | 100 ms |
 | effect size (`size`) | the width of the highlight, the blur depth, the widest flake or the copy's first diameter, in pixels | 20 px | - | 2.6 px | - | 5 px | 1.15 px |
 | zoom (`zoom`) | how far the view is enlarged by the end of the loop, or before it looks at the artwork | - | - | 1.06x | 1.7x | 4x | - |
 | flake count (`count`) | how many flakes fall | - | - | - | - | - | 28 |
+
+Every animation but the zoom times its move with `motion_ms`, and the rest of its loop holds the
+artwork still. The zoom instead takes a `rest_ms`: the rest holds the full artwork, and the zoom
+takes whatever the loop leaves it, so a longer rest shortens the zoom rather than lengthening the
+loop.
 
 Shine, disc, focus, pan and zoom run at a little over 31 frames a second (32 ms a frame), so their
 motion reads as one continuous movement; the snowfall moves slowly enough that 10 frames a second
@@ -145,6 +163,7 @@ while its animation is selected. A value outside the offered range is held insid
 | Pan: lap length | 4 - 30 s | 0.5 s |
 | Pan: zoom | 1 - 2x | 0.05x |
 | Zoom: loop length | 4 - 30 s | 0.5 s |
+| Zoom: rest between zooms | 0 - 10 s | 0.25 s |
 | Zoom: depth | 2.5 - 8x | 0.25x |
 | Zoom: copy size | 2 - 12 px | 0.5 px |
 | Snowfall: flake size | 1 - 2 px | 0.05 px |

@@ -43,6 +43,7 @@ from tuneshine_scrobble.animations.parameters import (
     FRAME_MS,
     LOOP_MS,
     MOTION_MS,
+    REST_MS,
     SIZE,
     SOURCE_SIZE,
     fit_artwork,
@@ -68,9 +69,14 @@ class _RecordingDevice:
         self.hardware_id = "device-1"
         self.name = "Tuneshine test"
         self.last_uri: str | None = None
+        self.shown_uri: str | None = None
         self.payloads: list[dict[str, str]] = []
         self.images: list[bytes] = []
         self.clears = 0
+
+    async def playing_uri(self) -> str | None:
+        """Return what the device says it currently shows."""
+        return self.shown_uri
 
     async def update_track(self, metadata: dict[str, str], image_data: bytes) -> None:
         """Record one update."""
@@ -461,6 +467,89 @@ async def test_clear_failure_does_not_block_other_devices() -> None:
         await asyncio.sleep(0.1)
     assert first.clears == 1
     assert first.last_uri is None
+
+
+async def test_a_device_already_showing_the_track_is_neither_generated_nor_sent_again() -> None:
+    """A device whose current status names the track is left alone, artwork and all."""
+    device = _RecordingDevice()
+    device.shown_uri = "library://track/1"
+    handler = _handler(device)
+    mass = cast("_FakeMass", handler.mass)
+
+    await handler.on_media_item_played(_report())
+
+    assert device.payloads == []
+    # the artwork was not generated for a track the device already shows
+    assert mass.metadata.calls == []
+    # and the handler knows the display is showing it
+    assert device.last_uri == "library://track/1"
+
+
+async def test_a_device_showing_another_track_still_receives_the_new_one() -> None:
+    """A device that shows an older track is updated with the one now playing."""
+    device = _RecordingDevice()
+    device.shown_uri = "library://track/0"
+    handler = _handler(device)
+
+    await handler.on_media_item_played(_report())
+
+    assert [payload["itemId"] for payload in device.payloads] == ["library://track/1"]
+
+
+async def test_a_device_whose_status_cannot_be_read_is_still_updated() -> None:
+    """A status that cannot be read never leaves the display showing nothing."""
+
+    class _UnreadableStatusDevice(_RecordingDevice):
+        async def playing_uri(self) -> str | None:
+            return None
+
+    device = _UnreadableStatusDevice()
+    handler = _handler(device)
+
+    await handler.on_media_item_played(_report())
+
+    assert [payload["itemId"] for payload in device.payloads] == ["library://track/1"]
+
+
+async def test_only_the_device_not_showing_the_track_is_sent_it() -> None:
+    """One device already showing the track does not cost the other its update."""
+    showing = _RecordingDevice()
+    showing.shown_uri = "library://track/1"
+    other = _RecordingDevice()
+    other.hardware_id = "device-2"
+    handler = TuneshineScrobbleHandler(
+        logging.getLogger(DOMAIN),
+        ScrobblerConfig(suffix_version=False),
+        {device.hardware_id: cast("TuneshineDevice", device) for device in (showing, other)},
+        mass=cast("MusicAssistant", _FakeMass()),
+    )
+
+    await handler.on_media_item_played(_report())
+
+    assert showing.payloads == []
+    assert [payload["itemId"] for payload in other.payloads] == ["library://track/1"]
+
+
+async def test_metrics_are_logged_only_at_debug_level(caplog: pytest.LogCaptureFixture) -> None:
+    """The end-to-end metrics name the time and size of an update, and only in debug."""
+    device = _RecordingDevice()
+    handler = _handler(device)
+
+    with caplog.at_level(logging.INFO, logger=DOMAIN):
+        await handler.on_media_item_played(_report())
+    assert not [record for record in caplog.records if "metrics" in record.getMessage()]
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=DOMAIN):
+        await handler.on_media_item_played(_report(uri="library://track/2"))
+    metrics = [record.getMessage() for record in caplog.records if "metrics" in record.getMessage()]
+
+    # the device's own line carries the size, generation and upload times, and the whole
+    # way from the report to the device; the summary carries the size and end-to-end time
+    assert len(metrics) == 2
+    assert all(" kB " in message and " ms" in message for message in metrics)
+    assert "uploaded in" in metrics[0]
+    assert "after the report" in metrics[1]
 
 
 async def test_multiple_devices_receive_the_track_independently() -> None:
@@ -930,6 +1019,49 @@ def _lit_extent(image: Image.Image) -> int:
     lit = image.convert("L").point(lambda value: 255 if value > 60 else 0)
     box = lit.getbbox()
     return 0 if box is None else int(box[2] - box[0])
+
+
+def test_zoom_rests_on_the_full_artwork_between_zooms() -> None:
+    """The zoom's rest holds the artwork still, then moves for what is left of the loop."""
+    tuned = {parameter_key("zoom", REST_MS): 2000}
+    data = encode_tuneshine_webp(_pattern_artwork(), animation="zoom", tuned=tuned)
+    durations = _animation_frame_durations(data)
+
+    # the opening hold is the rest plus the frame the zoom opens on, which is that same
+    # plain artwork; the loop's length and its motion stay as they were, so a rest
+    # shortens the zoom rather than lengthening the loop
+    assert durations[0] == 2000 + zoom_animation.DEFAULTS[FRAME_MS]
+    assert sum(durations) == 10000
+    assert sum(durations[1:]) == 10000 - durations[0]
+    assert max(durations[1:]) <= 2 * zoom_animation.DEFAULTS[FRAME_MS]
+
+    # the rest frame is the plain artwork: it is the frame the motion ends on, which is the
+    # copy grown back to the whole cover
+    artwork = fit_artwork(Image.open(BytesIO(_pattern_artwork())).convert("RGB"), SOURCE_SIZE)
+    built = zoom_animation.build(artwork, parameters_for("zoom", tuned))
+    assert built[0].tobytes() == built[1].tobytes() == built[-1].tobytes()
+    assert built[0].tobytes() != built[len(built) // 2].tobytes()
+
+
+def test_zoom_rests_by_default_not_at_all() -> None:
+    """The zoom zooms without pausing unless a rest is tuned."""
+    assert zoom_animation.DEFAULTS[REST_MS] == 0
+    durations = _animation_frame_durations(
+        encode_tuneshine_webp(_pattern_artwork(), animation="zoom")
+    )
+    assert durations[0] <= 2 * zoom_animation.DEFAULTS[FRAME_MS]
+    assert sum(durations) == 10000
+
+
+def test_zoom_rest_keeps_the_loop_closing_and_moving_when_tuned_to_its_limits() -> None:
+    """A rest tuned past what the loop can spare leaves the zoom one frame to move."""
+    tuned = {parameter_key("zoom", REST_MS): 30000, parameter_key("zoom", LOOP_MS): 4000}
+    durations = _animation_frame_durations(
+        encode_tuneshine_webp(_pattern_artwork(), animation="zoom", tuned=tuned)
+    )
+
+    assert sum(durations) == 4000
+    assert durations[0] < 4000
 
 
 def test_snowing_animation_keeps_moving() -> None:

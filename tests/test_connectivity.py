@@ -573,3 +573,56 @@ async def test_dropping_a_device_also_clears_its_address(
 
     assert provider._devices == {}
     assert provider._connected_addresses == set()
+
+
+async def test_a_device_showing_the_track_is_not_uploaded_to_again(
+    device: FakeTuneshine, session: aiohttp.ClientSession
+) -> None:
+    """The device's own status names the track it shows, and nothing else does."""
+    device.state_extra = {
+        "imageSource": "local",
+        "localMetadata": {"itemId": "library://track/1"},
+    }
+    provider = _provider(_FakeMass(session), [device.base_url])
+    await provider._refresh_devices()
+    known = provider._devices[device.hardware_id]
+
+    assert await known.playing_uri() == "library://track/1"
+
+    child = {"itemId": "library://track/2"}
+    device.state_extra = {"imageSource": "local", "localMetadata": child}
+    assert await known.playing_uri() == "library://track/2"
+
+    # a display showing an image the local API did not set is not one of its tracks
+    device.state_extra = {"imageSource": "remote", "localMetadata": child}
+    assert await known.playing_uri() is None
+
+    # a device that stopped answering has an unknown display, not the track it last had
+    await device.stop()
+    assert await known.playing_uri() is None
+
+
+async def test_connecting_remembers_the_track_already_on_the_display(
+    device: FakeTuneshine, session: aiohttp.ClientSession
+) -> None:
+    """A device that is connected while showing a track is not sent it again."""
+    device.state_extra = {
+        "imageSource": "local",
+        "localMetadata": {"itemId": "library://track/1"},
+    }
+    client = TuneshineDevice(session, device.base_url)
+
+    await client.connect()
+
+    assert client.last_uri == "library://track/1"
+
+
+async def test_connecting_to_an_idle_device_shows_no_track(
+    device: FakeTuneshine, session: aiohttp.ClientSession
+) -> None:
+    """A device with no track on its display has none to hold back."""
+    client = TuneshineDevice(session, device.base_url)
+
+    await client.connect()
+
+    assert client.last_uri is None

@@ -11,7 +11,7 @@ from io import BytesIO
 from PIL import Image, ImageDraw, UnidentifiedImageError
 
 from .animations import ANIMATION_NONE, ANIMATIONS, parameters_for
-from .animations.parameters import ARTWORK_SIZE, SOURCE_SIZE, fit_artwork, frame_times
+from .animations.parameters import ARTWORK_SIZE, SOURCE_SIZE, fit_artwork, frame_times, rest_ms
 
 _MIN_CONTRAST_RATIO = 2.5
 _MIN_COLOR_LUMINANCE = 0.20
@@ -96,14 +96,43 @@ def _encode_artwork(
     source = fit_artwork(artwork, SOURCE_SIZE)
     frames = known.builder(source, params)
     durations = frame_times(params)
+    if rest_ms(params) > 0:
+        # the loop opens on the plain artwork and its first moving frame is that artwork
+        # again: they are the same picture held still for the rest plus one frame time, so
+        # the hold is folded into one frame, which the encoder would do to it anyway
+        frames, durations = _fold_rest(frames, durations)
     try:
-        data = _encode_animation(frames, durations)
+        data = _encode_animation(frames, durations, hold=rest_ms(params) > 0)
     except (OSError, ValueError) as err:
         raise TuneshineImageError(message) from err
     return data
 
 
-def _encode_animation(frames: list[Image.Image], durations: list[int]) -> bytes:
+def _fold_rest(
+    frames: list[Image.Image], durations: list[int]
+) -> tuple[list[Image.Image], list[int]]:
+    """
+    Return the loop with the opening rest folded into the frames that repeat it.
+
+    A loop that rests opens on the plain artwork, which the first frame of its motion can
+    be again: the two are one hold on the same picture, so their time is kept on the rest
+    frame instead of being split over two identical frames.
+
+    :param frames: The frames of one loop, the first one shown first.
+    :param durations: How long each of those frames stays on screen, in milliseconds.
+    """
+    rest = frames[0].tobytes()
+    index = 1
+    while index < len(frames) and frames[index].tobytes() == rest:
+        index += 1
+    if index == 1:
+        return frames, durations
+    return [frames[0], *frames[index:]], [sum(durations[:index]), *durations[index:]]
+
+
+def _encode_animation(
+    frames: list[Image.Image], durations: list[int], *, hold: bool = False
+) -> bytes:
     """
     Encode one loop as an animated WebP that fits the device's image budget.
 
@@ -114,13 +143,15 @@ def _encode_animation(frames: list[Image.Image], durations: list[int]) -> bytes:
 
     :param frames: The frames of one loop, the first one shown first.
     :param durations: How long each of those frames stays on screen, in milliseconds.
+    :param hold: Whether the opening frame is the artwork held still, which is kept apart
+        when the frames are thinned so the rest stays on the artwork it rests on.
     """
     while True:
         data = _encode_at_best_quality(frames, durations)
         if len(data) <= ANIMATION_BUDGET or len(frames) <= 1:
             return data
         # every quality overflowed: drop every other frame and try the qualities again
-        frames, durations = _thin_frames(frames, durations)
+        frames, durations = _thin_frames(frames, durations, hold=hold)
 
 
 def _encode_at_best_quality(frames: list[Image.Image], durations: list[int]) -> bytes:
@@ -173,16 +204,22 @@ def _encode_at_quality(frames: list[Image.Image], durations: list[int], quality:
 
 
 def _thin_frames(
-    frames: list[Image.Image], durations: list[int]
+    frames: list[Image.Image], durations: list[int], *, hold: bool = False
 ) -> tuple[list[Image.Image], list[int]]:
     """
     Return every other frame of a loop, its time folded into the frame kept before it.
 
-    The loop still lasts as long as before, and still starts on the same frame.
+    The loop still lasts as long as before, and still starts on the same frame. A loop that
+    rests on the artwork is thinned from its moving frames only: the rest is one long hold
+    on the plain artwork, so folding a moving frame into it would hold that frame instead.
 
     :param frames: The frames of one loop.
     :param durations: How long each of those frames stays on screen, in milliseconds.
+    :param hold: Whether the opening frame is the artwork held still.
     """
+    if hold and len(frames) > 1:
+        kept_motion, motion_times = _thin_frames(frames[1:], durations[1:])
+        return [frames[0], *kept_motion], [durations[0], *motion_times]
     kept: list[Image.Image] = []
     times: list[int] = []
     for index, (frame, duration) in enumerate(zip(frames, durations, strict=True)):

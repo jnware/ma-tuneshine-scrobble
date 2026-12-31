@@ -95,6 +95,7 @@ class FakeTuneshine:
         self.fail_status = 408
         self.hang = 0
         self.hang_seconds = 5.0
+        self.state_extra: dict[str, Any] = {}
         self._server: TestServer | None = None
         self._port: int | None = None
         self._base_url: str | None = None
@@ -147,7 +148,9 @@ class FakeTuneshine:
         self.requests.append(("GET", "/state"))
         if (failed := await self._fail_if_asked()) is not None:
             return failed
-        return web.json_response({"hardwareId": self.hardware_id, "name": self.name})
+        return web.json_response(
+            {"hardwareId": self.hardware_id, "name": self.name, **self.state_extra}
+        )
 
     async def _handle_post_image(self, request: web.Request) -> web.Response:
         """Answer POST /image."""

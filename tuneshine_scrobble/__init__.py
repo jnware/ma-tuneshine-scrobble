@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from ipaddress import IPv6Address
@@ -497,6 +498,7 @@ class TuneshineScrobbleHandler:
 
     async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:
         """Update selected devices when an eligible track starts playing."""
+        started = time.monotonic()
         if not self._is_eligible_report(report):
             return
 
@@ -517,13 +519,121 @@ class TuneshineScrobbleHandler:
         for device in devices:
             self._cancel_clear(device)
 
-        if all(device.last_uri == report.uri for device in devices):
+        # Only a device that has not been sent the track needs the artwork. Each is claimed
+        # before anything is generated, so a second report of the same track, which the
+        # server sends every so often, neither generates nor uploads it again.
+        waiting, claimed = self._claim_track_updates(devices, report.uri)
+        if not waiting:
+            return
+        self._in_flight.update(claimed)
+        try:
+            await self._send_track(report, waiting, started=started)
+        finally:
+            self._in_flight.difference_update(claimed)
+
+    def _claim_track_updates(
+        self, devices: list[TuneshineDevice], uri: str
+    ) -> tuple[list[TuneshineDevice], set[tuple[str, str]]]:
+        """
+        Return the devices that need the track, and the (device, track) pairs claimed for it.
+
+        A device that was already sent the track, or whose update is still on its way, is left
+        out; the pairs of the rest are claimed so a second report of the same track neither
+        generates the artwork again nor sends it twice.
+
+        :param devices: The devices the track could be sent to.
+        :param uri: The track that is playing.
+        """
+        waiting: list[TuneshineDevice] = []
+        claimed: set[tuple[str, str]] = set()
+        for device in devices:
+            if (hardware_id := device.hardware_id) is None:
+                self.logger.error("Skipping uninitialized Tuneshine %s", device.name)
+                continue
+            key = (hardware_id, uri)
+            if device.last_uri != uri and key not in self._in_flight:
+                waiting.append(device)
+                claimed.add(key)
+        return waiting, claimed
+
+    async def _send_track(
+        self,
+        report: MediaItemPlaybackProgressReport,
+        devices: list[TuneshineDevice],
+        *,
+        started: float,
+    ) -> None:
+        """
+        Generate the artwork of a track once and hand it to the devices that need it.
+
+        :param report: The playback report of the track.
+        :param devices: The devices that will be sent the track.
+        :param started: The monotonic time the playback report was received at.
+        """
+        pending = await self._devices_not_showing(devices, report.uri)
+        if not pending:
             return
 
+        artwork_started = time.monotonic()
         image_data, has_artwork = await self._load_artwork(report)
+        metrics = _UpdateMetrics(
+            image_bytes=len(image_data),
+            generated_ms=(time.monotonic() - artwork_started) * 1000,
+            received=started,
+        )
         metadata = self._track_metadata(report, include_image_url=has_artwork)
         await asyncio.gather(
-            *(self._update_device(device, report.uri, metadata, image_data) for device in devices)
+            *(
+                self._update_device(device, report.uri, metadata, image_data, metrics)
+                for device in pending
+            )
+        )
+        self._log_round_trip(len(pending), metrics)
+
+    async def _devices_not_showing(
+        self, devices: list[TuneshineDevice], uri: str
+    ) -> list[TuneshineDevice]:
+        """
+        Return the devices whose current state does not already show the track.
+
+        A device that reports the track itself needs neither the artwork nor the upload:
+        sending it again would only take the one connection it serves away from its own
+        work and start the animation over. A device that cannot be asked counts as not
+        showing the track, so a status that cannot be read never leaves a display behind.
+
+        :param devices: The devices the track could be sent to.
+        :param uri: The track that is playing.
+        """
+        shown = await asyncio.gather(*(device.playing_uri() for device in devices))
+        pending: list[TuneshineDevice] = []
+        for device, current in zip(devices, shown, strict=True):
+            if current == uri:
+                device.last_uri = uri
+                self.logger.debug(
+                    "Tuneshine %s already plays track %s: not sending it again",
+                    device.name,
+                    uri,
+                )
+                continue
+            pending.append(device)
+        return pending
+
+    def _log_round_trip(self, devices: int, metrics: _UpdateMetrics) -> None:
+        """
+        Log the end-to-end cost of one track, when debug logging is on.
+
+        :param devices: How many devices were sent the track.
+        :param metrics: What the track cost to generate and deliver.
+        """
+        if not self.logger.isEnabledFor(logging.DEBUG):
+            return
+        self.logger.debug(
+            "Tuneshine metrics: %.1f kB image generated in %.0f ms, uploaded to %d device(s) "
+            "%.0f ms after the report",
+            metrics.image_bytes / 1024,
+            metrics.generated_ms,
+            devices,
+            metrics.since_report_ms,
         )
 
     def _is_eligible_report(self, report: MediaItemPlaybackProgressReport) -> bool:
@@ -705,26 +815,60 @@ class TuneshineScrobbleHandler:
         uri: str,
         metadata: dict[str, str],
         image_data: bytes,
+        metrics: _UpdateMetrics,
     ) -> None:
         """Update one device without resending successful updates to other devices."""
-        hardware_id = device.hardware_id
-        if hardware_id is None:
-            self.logger.error("Skipping uninitialized Tuneshine %s", device.name)
-            return
-        request_key = (hardware_id, uri)
-        if device.last_uri == uri or request_key in self._in_flight:
-            return
-
-        self._in_flight.add(request_key)
+        # the caller claimed this (device, track) pair before generating the artwork, so a
+        # report of the same track that came in meanwhile neither generated nor sent again
+        upload_started = time.monotonic()
         try:
             await device.update_track(metadata, image_data)
         except TuneshineApiError as err:
             self.logger.warning("Unable to update Tuneshine %s: %s", device.name, err)
         else:
             device.last_uri = uri
-            self.logger.debug("Updated Tuneshine %s with track %s", device.name, uri)
-        finally:
-            self._in_flight.discard(request_key)
+            self._log_device_update(
+                device, uri, metrics, upload_ms=(time.monotonic() - upload_started) * 1000
+            )
+
+    def _log_device_update(
+        self, device: TuneshineDevice, uri: str, metrics: _UpdateMetrics, *, upload_ms: float
+    ) -> None:
+        """
+        Log how a track reached one device, and how much the image cost, when in debug.
+
+        :param device: The device that was updated.
+        :param uri: The track the device now shows.
+        :param metrics: What the track cost to generate and deliver.
+        :param upload_ms: How long the upload took, in milliseconds.
+        """
+        if not self.logger.isEnabledFor(logging.DEBUG):
+            return
+        self.logger.debug("Updated Tuneshine %s with track %s", device.name, uri)
+        self.logger.debug(
+            "Tuneshine %s metrics: %.1f kB image, generated in %.0f ms, uploaded in %.0f ms, "
+            "%.0f ms end to end",
+            device.name,
+            metrics.image_bytes / 1024,
+            metrics.generated_ms,
+            upload_ms,
+            metrics.since_report_ms,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _UpdateMetrics:
+    """What one track cost to deliver, for the debug log."""
+
+    image_bytes: int
+    generated_ms: float
+    # the monotonic time the playback report was received at
+    received: float
+
+    @property
+    def since_report_ms(self) -> float:
+        """Return how long has passed since the report was received, in milliseconds."""
+        return (time.monotonic() - self.received) * 1000
 
 
 @dataclass(frozen=True, slots=True)

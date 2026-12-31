@@ -25,15 +25,22 @@ SOURCE_SIZE: Final[int] = 256
 #   SIZE      how big the effect is, in pixels of the 64-pixel artwork
 #   ZOOM      how far the view is enlarged over the 64-pixel artwork
 #   COUNT     how many things the animation draws
+#   REST_MS   how long a loop holds the full artwork still between moves, in milliseconds;
+#             the moving part is cut from what is left of the loop
 LOOP_MS: Final[str] = "loop_ms"
 MOTION_MS: Final[str] = "motion_ms"
 FRAME_MS: Final[str] = "frame_ms"
 SIZE: Final[str] = "size"
 ZOOM: Final[str] = "zoom"
 COUNT: Final[str] = "count"
+REST_MS: Final[str] = "rest_ms"
 
 # the values of one animation's parameters, by name
 Parameters = Mapping[str, float]
+
+# A rest never takes the whole loop: the moving part keeps at least this long, so a rest
+# tuned past what the loop can spare still leaves a visible move to cut frames from.
+MIN_MOTION_MS: Final[int] = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,10 +79,18 @@ def fit_artwork(source: Image.Image, size: int = ARTWORK_SIZE) -> Image.Image:
 
 def rest_ms(params: Parameters) -> int:
     """
-    Return how long a loop holds the artwork still before it moves, in milliseconds.
+    Return how long a loop holds the art still before it moves, in milliseconds.
+
+    An animation that names REST_MS rests for that long between moves and cuts the moving
+    part from what is left of the loop, so the loop as a whole keeps its length. One that
+    does not, times its move with MOTION_MS instead.
 
     :param params: The parameters of the animation.
     """
+    if (rest := params.get(REST_MS)) is not None:
+        # the rest leaves room for the move, so a loop always moves for a visible moment
+        spare = int(params[LOOP_MS]) - MIN_MOTION_MS
+        return min(max(0, int(rest)), max(0, spare))
     return max(0, int(params[LOOP_MS]) - int(params[MOTION_MS]))
 
 
@@ -89,12 +104,14 @@ def frame_times(params: Parameters) -> list[int]:
     :param params: The parameters of the animation.
     """
     loop = int(params[LOOP_MS])
-    motion = min(int(params[MOTION_MS]), loop)
+    rest = rest_ms(params)
+    # an animation that rests by REST_MS moves for what is left of the loop; one that times
+    # its move with MOTION_MS may state less, but never more than the loop it sits in
+    motion = loop - rest if REST_MS in params else min(int(params[MOTION_MS]), loop)
     frame_ms = max(1, int(params[FRAME_MS]))
     frames = max(1, round(motion / frame_ms))
     base, extra = divmod(motion, frames)
     times = [base + (1 if index < extra else 0) for index in range(frames)]
-    rest = loop - motion
     if rest > 0:
         times.insert(0, rest)
     return times

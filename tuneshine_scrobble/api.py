@@ -14,6 +14,10 @@ import aiohttp
 # image upload, which the device may have to decode first.
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=5)
 UPLOAD_TIMEOUT = aiohttp.ClientTimeout(total=30, sock_connect=5)
+# A look at what the device currently shows only tells whether an update is needed at all,
+# so it waits a much shorter time than an update does and never retries: a device slow to
+# answer must not hold the next track's artwork back.
+STATE_TIMEOUT = aiohttp.ClientTimeout(total=3, sock_connect=2)
 
 # The device runs a small embedded web server with a single worker task: it answers one
 # connection at a time and gives up on a request it cannot start, or finish, in time with
@@ -64,6 +68,25 @@ class TuneshineDevice:
         self.hardware_id = hardware_id
         if isinstance(state.get("name"), str) and state["name"]:
             self.name = state["name"]
+        # the display may already be showing a track, which a reload of the plugin must not
+        # send again: remember it as what this device holds
+        self.last_uri = _shown_uri(state)
+
+    async def playing_uri(self) -> str | None:
+        """
+        Return the item the device currently shows, if it shows one.
+
+        A device that is not showing an item of its own (its idle image, the startup splash
+        or a remote one) returns None, so a report is never held back for it. A device that
+        cannot be asked is treated the same way: what it shows is unknown, not known to be
+        the track.
+        """
+        try:
+            return _shown_uri(
+                await self._request_json("GET", "/state", timeout=STATE_TIMEOUT, retry=False)
+            )
+        except TuneshineApiError:
+            return None
 
     async def update_track(self, metadata: Mapping[str, str], image_data: bytes) -> None:
         """Upload the artwork of a track and the metadata that goes with it."""
@@ -100,6 +123,7 @@ class TuneshineDevice:
         *,
         form_data: aiohttp.FormData | None = None,
         timeout: aiohttp.ClientTimeout | None = None,
+        retry: bool = True,
     ) -> dict[str, Any]:
         """
         Make a bounded JSON request and report malformed or failed responses.
@@ -110,11 +134,18 @@ class TuneshineDevice:
         :param path: The device path to request.
         :param form_data: Multipart form data to send as the request body.
         :param timeout: The timeout of one attempt, the request timeout when not given.
+        :param retry: Whether a busy device is asked again after a pause.
         """
         request_timeout = timeout or REQUEST_TIMEOUT
-        return await _with_retries(
-            lambda: self._attempt_json(method, path, form_data=form_data, timeout=request_timeout)
-        )
+
+        async def attempt() -> dict[str, Any]:
+            return await self._attempt_json(
+                method, path, form_data=form_data, timeout=request_timeout
+            )
+
+        if not retry:
+            return await attempt()
+        return await _with_retries(attempt)
 
     async def _attempt_json(
         self,
@@ -155,6 +186,24 @@ class TuneshineDevice:
         if not isinstance(payload, dict):
             raise TuneshineApiError(f"{method} {path} returned a non-object JSON response")
         return payload
+
+
+def _shown_uri(state: Mapping[str, Any]) -> str | None:
+    """
+    Return the item a device state says its display shows, if it shows one.
+
+    Only an image the local API set is one of ours: a remote image or the device's own
+    idle or startup picture is not a track this plugin sent, so it names no item.
+
+    :param state: The device state, as GET /state returns it.
+    """
+    if state.get("imageSource") not in (None, "local"):
+        return None
+    metadata = state.get("localMetadata")
+    if not isinstance(metadata, Mapping):
+        return None
+    item_id = metadata.get("itemId")
+    return item_id if isinstance(item_id, str) and item_id else None
 
 
 def _describe(err: BaseException) -> str:

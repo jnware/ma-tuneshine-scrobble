@@ -14,7 +14,8 @@
   "documentation": "https://github.com/jnware/ma-tuneshine-scrobble#readme",
   "support_url": "https://github.com/jnware/ma-tuneshine-scrobble/issues",
   "credits": [
-    "The album placeholder draws the [Lucide Disc3 icon](https://github.com/lucide-icons/lucide/blob/main/icons/disc-3.svg)"
+    "The album placeholder draws the [Lucide Disc3 icon](https://github.com/lucide-icons/lucide/blob/main/icons/disc-3.svg)",
+    "The artwork text is set in the [Tiny5](https://github.com/Gissio/font_Tiny5) pixel font (SIL Open Font License 1.1)"
   ],
   "multi_instance": true,
   "mdns_discovery": [

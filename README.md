@@ -34,6 +34,8 @@ Once installed, add it as a music source under **Settings > Music sources**.
   default).
 - Optionally adds a looping animation to the artwork or placeholder. See
   [Artwork animations](#artwork-animations).
+- Optionally draws the track's metadata over the artwork, in up to four lines. See
+  [Text over the artwork](#text-over-the-artwork).
 
 When a track has no artwork, the plugin draws the UI's `lucide-disc-3` album icon instead. Its
 saturated foreground and background colors are distinct and deterministic from the normalized album
@@ -92,6 +94,51 @@ With debug logging on, the plugin logs what each track cost end to end: how long
 generate, how long it took to upload to each device, how big the image is, and how long passed
 between the playback report and the device taking the update. The logs carry no track or device
 details beyond the device's name.
+
+## Text over the artwork
+
+The plugin can draw the metadata of the playing track over the artwork it sends. Turn the text on
+with **Text over the artwork** in the plugin's settings; everything else about it then appears under
+the advanced options. The text is drawn once for each track, and while an artwork animation moves
+under it the text stays fixed.
+
+Up to four lines are drawn, in two blocks: a block at the top of the artwork and one at the
+bottom, each holding up to two lines. Every line picks:
+
+- **Metadata**: the track title, artist, album, album artist, year, version, track number or
+  duration, or **Empty** to skip the line. A line whose metadata this track has no value for is not
+  drawn either, and the lines that remain close up the gap.
+- **Alignment**: set against the left or the right edge of the artwork.
+- **Font color**: six hexadecimal digits, such as `ffffff`.
+- **Outline color and width**: the color of the outline around the letters, and how thick it is in
+  pixels; 0 draws none.
+
+Each block also picks its own **text opacity**: how strongly that block stands out from the
+artwork, from 0 (invisible) to 1 (solid). A block is drawn as one picture, its letters and their
+outlines together, so fading it fades both into the artwork at once.
+
+And every track shares:
+
+- **Edge padding**: how far the drawn text, its outline included, stays from the edge of the artwork,
+  in pixels;
+- **Line spacing**: how many pixels of blank artwork sit between the two lines of a block;
+- **Uppercase**: whether every line is drawn in capitals, on by default.
+
+The settings of a block, and those of its two lines, sit together under that block, so the top and
+the bottom block each read as one section of the settings.
+
+A fresh install draws four lines, all white with a one-pixel black outline: the track and the
+artist on top, the year over the album below, with the block at the top at 70 % opacity and the
+one at the bottom at 50 %.
+
+The text is set in [Tiny5](https://github.com/Gissio/font_Tiny5), a free five-pixel bitmap font that
+ships with the plugin. Each letter is a set of whole pixels with no anti-aliasing, so the text stays
+crisp on an artwork that is only 64 pixels square. A line that is wider than the artwork is cut
+short and ends in an ellipsis, and a character the font has no glyph for is drawn as its missing
+glyph.
+
+A line showing the year or the track number makes the plugin look the track up, since the playback
+report does not carry those. A track that cannot be looked up is drawn without that line.
 
 ## Artwork animations
 

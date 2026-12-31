@@ -87,6 +87,174 @@
     "animation_snow_count": {
       "label": "Snowfall: flake count",
       "description": "How many snowflakes fall across the artwork."
+    },
+    "text_enabled": {
+      "label": "Text over the artwork",
+      "description": "Draw the metadata of the playing track over the artwork sent to the Tuneshine. The text is fixed while an artwork animation moves under it."
+    },
+    "text_padding": {
+      "label": "Text: edge padding",
+      "description": "How far the drawn text, its outline included, stays from the edge of the artwork, in pixels."
+    },
+    "text_line_spacing": {
+      "label": "Text: line spacing",
+      "description": "How many pixels of blank artwork sit between the two lines of a text block."
+    },
+    "text_uppercase": {
+      "label": "Text: uppercase",
+      "description": "Draw every line of text in capitals."
+    },
+    "text_top_line_1_metadata": {
+      "label": "Line 1: metadata",
+      "description": "The metadata of the playing track this line shows. A line set to empty is not drawn, and neither is a line whose metadata this track has no value for.",
+      "options": {
+        "empty": "Empty (skip this line)",
+        "title": "Track title",
+        "artist": "Artist",
+        "album": "Album",
+        "album_artist": "Album artist",
+        "year": "Year",
+        "version": "Track version",
+        "track_number": "Track number",
+        "duration": "Duration"
+      }
+    },
+    "text_top_line_1_align": {
+      "label": "Line 1: alignment",
+      "description": "Which edge of the artwork this line is set against.",
+      "options": {
+        "left": "Left",
+        "right": "Right"
+      }
+    },
+    "text_top_line_1_font_color": {
+      "label": "Line 1: font color",
+      "description": "The color of the letters, as six hexadecimal digits, such as ffffff."
+    },
+    "text_top_line_1_outline_color": {
+      "label": "Line 1: outline color",
+      "description": "The color of the outline around the letters, as six hexadecimal digits, such as 000000."
+    },
+    "text_top_line_1_outline_width": {
+      "label": "Line 1: outline width",
+      "description": "How thick the outline around the letters is, in pixels; 0 draws none."
+    },
+    "text_top_line_2_metadata": {
+      "label": "Line 2: metadata",
+      "description": "The metadata of the playing track this line shows. A line set to empty is not drawn, and neither is a line whose metadata this track has no value for.",
+      "options": {
+        "empty": "Empty (skip this line)",
+        "title": "Track title",
+        "artist": "Artist",
+        "album": "Album",
+        "album_artist": "Album artist",
+        "year": "Year",
+        "version": "Track version",
+        "track_number": "Track number",
+        "duration": "Duration"
+      }
+    },
+    "text_top_line_2_align": {
+      "label": "Line 2: alignment",
+      "description": "Which edge of the artwork this line is set against.",
+      "options": {
+        "left": "Left",
+        "right": "Right"
+      }
+    },
+    "text_top_line_2_font_color": {
+      "label": "Line 2: font color",
+      "description": "The color of the letters, as six hexadecimal digits, such as ffffff."
+    },
+    "text_top_line_2_outline_color": {
+      "label": "Line 2: outline color",
+      "description": "The color of the outline around the letters, as six hexadecimal digits, such as 000000."
+    },
+    "text_top_line_2_outline_width": {
+      "label": "Line 2: outline width",
+      "description": "How thick the outline around the letters is, in pixels; 0 draws none."
+    },
+    "text_bottom_line_1_metadata": {
+      "label": "Line 1: metadata",
+      "description": "The metadata of the playing track this line shows. A line set to empty is not drawn, and neither is a line whose metadata this track has no value for.",
+      "options": {
+        "empty": "Empty (skip this line)",
+        "title": "Track title",
+        "artist": "Artist",
+        "album": "Album",
+        "album_artist": "Album artist",
+        "year": "Year",
+        "version": "Track version",
+        "track_number": "Track number",
+        "duration": "Duration"
+      }
+    },
+    "text_bottom_line_1_align": {
+      "label": "Line 1: alignment",
+      "description": "Which edge of the artwork this line is set against.",
+      "options": {
+        "left": "Left",
+        "right": "Right"
+      }
+    },
+    "text_bottom_line_1_font_color": {
+      "label": "Line 1: font color",
+      "description": "The color of the letters, as six hexadecimal digits, such as ffffff."
+    },
+    "text_bottom_line_1_outline_color": {
+      "label": "Line 1: outline color",
+      "description": "The color of the outline around the letters, as six hexadecimal digits, such as 000000."
+    },
+    "text_bottom_line_1_outline_width": {
+      "label": "Line 1: outline width",
+      "description": "How thick the outline around the letters is, in pixels; 0 draws none."
+    },
+    "text_bottom_line_2_metadata": {
+      "label": "Line 2: metadata",
+      "description": "The metadata of the playing track this line shows. A line set to empty is not drawn, and neither is a line whose metadata this track has no value for.",
+      "options": {
+        "empty": "Empty (skip this line)",
+        "title": "Track title",
+        "artist": "Artist",
+        "album": "Album",
+        "album_artist": "Album artist",
+        "year": "Year",
+        "version": "Track version",
+        "track_number": "Track number",
+        "duration": "Duration"
+      }
+    },
+    "text_bottom_line_2_align": {
+      "label": "Line 2: alignment",
+      "description": "Which edge of the artwork this line is set against.",
+      "options": {
+        "left": "Left",
+        "right": "Right"
+      }
+    },
+    "text_bottom_line_2_font_color": {
+      "label": "Line 2: font color",
+      "description": "The color of the letters, as six hexadecimal digits, such as ffffff."
+    },
+    "text_bottom_line_2_outline_color": {
+      "label": "Line 2: outline color",
+      "description": "The color of the outline around the letters, as six hexadecimal digits, such as 000000."
+    },
+    "text_bottom_line_2_outline_width": {
+      "label": "Line 2: outline width",
+      "description": "How thick the outline around the letters is, in pixels; 0 draws none."
+    },
+    "text_top_opacity": {
+      "label": "Text opacity",
+      "description": "How strongly this block stands out from the artwork, from 0 (invisible) to 1 (solid). Its letters and their outline fade together, as one picture, so the artwork shows through both."
+    },
+    "text_bottom_opacity": {
+      "label": "Text opacity",
+      "description": "How strongly this block stands out from the artwork, from 0 (invisible) to 1 (solid). Its letters and their outline fade together, as one picture, so the artwork shows through both."
     }
+  },
+  "config_categories": {
+    "text_top_block": "Text at the top of the artwork",
+    "text_bottom_block": "Text at the bottom of the artwork"
   }
 }

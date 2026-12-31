@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw, UnidentifiedImageError
 
 from .animations import ANIMATION_NONE, ANIMATIONS, parameters_for
 from .animations.parameters import ARTWORK_SIZE, SOURCE_SIZE, fit_artwork, frame_times, rest_ms
+from .text import TrackText
 
 _MIN_CONTRAST_RATIO = 2.5
 _MIN_COLOR_LUMINANCE = 0.20
@@ -42,9 +43,10 @@ def encode_tuneshine_webp(
     *,
     animation: str = ANIMATION_NONE,
     tuned: Mapping[str, object] | None = None,
+    text: TrackText | None = None,
 ) -> bytes:
     """
-    Crop artwork to a square and encode it as a 64-pixel WebP.
+    Crop artwork to a square, draw its text, and encode it as a 64-pixel WebP.
 
     :param image_data: The artwork to encode, in any format Pillow can read.
     :param animation: The animation to add to the artwork, or ``none`` for a still image.
@@ -52,6 +54,7 @@ def encode_tuneshine_webp(
         further updates.
     :param tuned: The tuned animation parameters, by their config key. Each is held within
         the range its setting allows; the rest keep the animation's defaults.
+    :param text: The text of the track, or None for no text over the artwork.
     """
     try:
         with Image.open(BytesIO(image_data)) as source:
@@ -59,7 +62,11 @@ def encode_tuneshine_webp(
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as err:
         raise TuneshineImageError("Artwork could not be converted to WebP") from err
     return _encode_artwork(
-        artwork, animation=animation, tuned=tuned, message="Artwork could not be converted"
+        artwork,
+        animation=animation,
+        tuned=tuned,
+        text=text,
+        message="Artwork could not be converted",
     )
 
 
@@ -68,6 +75,7 @@ def _encode_artwork(
     *,
     animation: str,
     tuned: Mapping[str, object] | None,
+    text: TrackText | None,
     message: str,
 ) -> bytes:
     """
@@ -78,10 +86,11 @@ def _encode_artwork(
         that zooms or turns samples real detail; it fits every frame to the artwork size.
     :param animation: The animation to add to the artwork, or ``none`` for a still image.
     :param tuned: The tuned animation parameters, by their config key.
+    :param text: The text of the track, or None for no text over the artwork.
     :param message: The error message used when the image cannot be encoded.
     """
     if animation == ANIMATION_NONE:
-        image = fit_artwork(artwork, ARTWORK_SIZE)
+        image = text_layer(fit_artwork(artwork, ARTWORK_SIZE), text)
         output = BytesIO()
         try:
             image.save(output, format="WEBP", quality=90, method=_STILL_ENCODE_METHOD)
@@ -96,6 +105,13 @@ def _encode_artwork(
     source = fit_artwork(artwork, SOURCE_SIZE)
     frames = known.builder(source, params)
     durations = frame_times(params)
+    if text is not None and not text.is_empty:
+        # The text stays fixed while the artwork moves under it, so one layer is cut and
+        # laid over every frame of the loop: the text does not move along with the artwork,
+        # and the lines are set once rather than once per frame.
+        layer = text.layer(size=ARTWORK_SIZE)
+        if layer is not None:
+            frames = [_stamp(frame, layer) for frame in frames]
     if rest_ms(params) > 0:
         # the loop opens on the plain artwork and its first moving frame is that artwork
         # again: they are the same picture held still for the rest plus one frame time, so
@@ -106,6 +122,34 @@ def _encode_artwork(
     except (OSError, ValueError) as err:
         raise TuneshineImageError(message) from err
     return data
+
+
+def text_layer(image: Image.Image, text: TrackText | None) -> Image.Image:
+    """
+    Return the artwork with the text of the track drawn over it.
+
+    :param image: The artwork, at the artwork size.
+    :param text: The text of the track, or None for no text over the artwork.
+    """
+    if text is None or text.is_empty:
+        return image
+    layer = text.layer(size=ARTWORK_SIZE)
+    return image if layer is None else _stamp(image, layer)
+
+
+def _stamp(image: Image.Image, layer: Image.Image) -> Image.Image:
+    """
+    Lay a transparent layer over one frame of artwork.
+
+    A frame is copied before the layer goes onto it, so a frame the animation keeps in
+    common with another, such as the artwork a loop rests on, is not changed twice.
+
+    :param image: The frame to draw on.
+    :param layer: The layer to lay over it.
+    """
+    stamped = image.copy()
+    stamped.paste(layer, (0, 0), layer)
+    return stamped
 
 
 def _fold_rest(
@@ -306,6 +350,7 @@ def get_placeholder_webp(
     *,
     animation: str = ANIMATION_NONE,
     tuned: tuple[tuple[str, object], ...] = (),
+    text: TrackText | None = None,
 ) -> bytes:
     """
     Draw the UI's Lucide Disc3 placeholder over deterministic album colors.
@@ -315,6 +360,7 @@ def get_placeholder_webp(
     :param animation: The animation to add to the placeholder, or ``none`` for still.
     :param tuned: The tuned animation parameters as hashable key/value pairs, by their
         config key, so the cache tells apart placeholders drawn with different tuning.
+    :param text: The text of the track, or None for no text over the placeholder.
     """
     background, foreground = get_album_colors(album, artist)
     size = ARTWORK_SIZE * _UPSCALE
@@ -366,6 +412,7 @@ def get_placeholder_webp(
         artwork,
         animation=animation,
         tuned=dict(tuned),
+        text=text,
         message="Album placeholder could not be encoded",
     )
 

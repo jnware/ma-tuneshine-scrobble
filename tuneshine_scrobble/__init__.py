@@ -6,14 +6,18 @@ import asyncio
 import logging
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import IPv6Address
 from typing import TYPE_CHECKING, Final, cast, override
 from urllib.parse import urlsplit
 
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import ConfigEntryType, MediaType, ProviderFeature
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import (
+    InvalidProviderID,
+    MediaNotFoundError,
+    MusicAssistantError,
+)
 from zeroconf import ServiceStateChange
 
 from music_assistant.helpers.scrobbler import ScrobblerConfig
@@ -29,6 +33,24 @@ from .animations import (
 )
 from .api import TuneshineApiError, TuneshineDevice
 from .images import TuneshineImageError, encode_tuneshine_webp, get_placeholder_webp
+from .text import (
+    METADATA_ALBUM,
+    METADATA_ALBUM_ARTIST,
+    METADATA_ARTIST,
+    METADATA_DURATION,
+    METADATA_TITLE,
+    METADATA_TRACK_NUMBER,
+    METADATA_VERSION,
+    METADATA_YEAR,
+    TextOverlay,
+    TrackText,
+)
+from .text_settings import (
+    SettingValue,
+    build_text_config_entries,
+    text_overlay,
+    text_setting_defaults,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
@@ -79,6 +101,23 @@ def _as_number(value: ConfigValueType) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     return float(value)
+
+
+def _format_duration(seconds: float) -> str:
+    """
+    Return a track duration as the minutes and seconds a line of text shows.
+
+    A duration that is unknown or out of range names no length, so it is left out of the
+    text rather than written down wrong.
+
+    :param seconds: The length of the track, in seconds.
+    """
+    if not isinstance(seconds, int | float) or isinstance(seconds, bool):
+        return ""
+    if seconds <= 0 or seconds > 24 * 60 * 60:
+        return ""
+    minutes, rest = divmod(round(seconds), 60)
+    return f"{minutes}:{rest:02d}"
 
 
 def _clear_task_id(hardware_id: str) -> str:
@@ -276,8 +315,18 @@ class TuneshineScrobbleProvider(PluginProvider):
             build_target_device_config_entry(self._devices, selected_device_id),
             build_animation_config_entry(selected_animation),
             *build_animation_parameter_entries(self._tuned_parameters()),
+            *build_text_config_entries(self._text_settings()),
             build_manual_addresses_config_entry(selected_addresses or []),
         )
+
+    def _text_settings(self) -> dict[str, SettingValue]:
+        """Return the configured text settings, by config key."""
+        settings = text_setting_defaults()
+        for key in settings:
+            value = self.get_config_value(key)
+            if isinstance(value, bool | float | int | str):
+                settings[key] = value
+        return settings
 
     def _tuned_parameters(self) -> dict[str, float]:
         """Return the tuned animation parameters configured for every animation."""
@@ -306,6 +355,7 @@ class TuneshineScrobbleProvider(PluginProvider):
                     CONF_ARTWORK_ANIMATION, ANIMATION_NONE, return_type=str
                 ),
                 tuned=tuple(sorted(self._tuned_parameters().items())),
+                text=text_overlay(self._text_settings()),
             ),
         )
         # The server replays the mDNS services it already knows when a provider loads, but a
@@ -745,6 +795,7 @@ class TuneshineScrobbleHandler:
         :returns: The WebP image data and whether it is the track's artwork (False when the
             placeholder was drawn).
         """
+        text = await self._track_text(report)
         if report.image_url:
             try:
                 thumbnail = await self.mass.metadata.get_thumbnail(
@@ -760,6 +811,7 @@ class TuneshineScrobbleHandler:
                             thumbnail,
                             animation=self.display.animation,
                             tuned=self.display.tuned_parameters,
+                            text=text,
                         ),
                         True,
                     )
@@ -775,8 +827,72 @@ class TuneshineScrobbleHandler:
             report.artist,
             animation=self.display.animation,
             tuned=self.display.tuned,
+            text=text,
         )
         return placeholder, False
+
+    async def _track_text(self, report: MediaItemPlaybackProgressReport) -> TrackText:
+        """
+        Return the text the artwork of a track carries.
+
+        The metadata the playback report carries is used as it is. The little it does not
+        carry, the year and number of the track, is looked up on the track itself, which the
+        lines only ask for when they show it. A track that cannot be looked up, or a value it
+        does not have, leaves the line that asked for it out.
+
+        :param report: The playback report of the track.
+        """
+        overlay = self.display.text
+        if not overlay.metadata:
+            return TrackText(overlay=overlay)
+        values = {
+            METADATA_TITLE: report.name,
+            METADATA_ARTIST: report.artist or "",
+            METADATA_ALBUM: report.album or "",
+            METADATA_ALBUM_ARTIST: report.album_artist or "",
+            METADATA_VERSION: report.version or "",
+            METADATA_DURATION: _format_duration(report.duration),
+        }
+        if wanted := overlay.looked_up_metadata:
+            values.update(await self._looked_up_metadata(report, wanted))
+        return TrackText(
+            overlay=overlay,
+            values=tuple(
+                sorted((name, value) for name, value in values.items() if name in overlay.metadata)
+            ),
+        )
+
+    async def _looked_up_metadata(
+        self, report: MediaItemPlaybackProgressReport, wanted: frozenset[str]
+    ) -> dict[str, str]:
+        """
+        Return the metadata of a track that the playback report does not carry.
+
+        :param report: The playback report of the track.
+        :param wanted: The metadata asked for, by the name a line selects.
+        """
+        try:
+            item = await self.mass.music.get_item_by_uri(report.uri)
+        except MediaNotFoundError, InvalidProviderID:
+            # the track is not a library item the server can look up, which is no reason to
+            # hold the rest of its text back
+            return {}
+        except MusicAssistantError as err:
+            # a track that cannot be looked up is drawn without the lines that asked for
+            # it, rather than leaving the display on the track before
+            self.logger.debug("Unable to look up track %s for its text: %s", report.uri, err)
+            return {}
+        values: dict[str, str] = {}
+        if METADATA_YEAR in wanted:
+            album = getattr(item, "album", None)
+            year = getattr(album, "year", None) or getattr(item, "year", None)
+            if isinstance(year, int):
+                values[METADATA_YEAR] = str(year)
+        if METADATA_TRACK_NUMBER in wanted:
+            number = getattr(item, "track_number", 0)
+            if isinstance(number, int) and number > 0:
+                values[METADATA_TRACK_NUMBER] = str(number)
+        return values
 
     def _track_metadata(
         self, report: MediaItemPlaybackProgressReport, *, include_image_url: bool
@@ -880,6 +996,8 @@ class TuneshineDisplayOptions:
     # the tuned animation parameters as hashable key/value pairs, so the placeholder cache
     # tells placeholders of different tuning apart
     tuned: tuple[tuple[str, float], ...] = ()
+    # the text drawn over the artwork, or an overlay without lines for none
+    text: TextOverlay = field(default_factory=TextOverlay)
 
     @property
     def tuned_parameters(self) -> dict[str, float]:

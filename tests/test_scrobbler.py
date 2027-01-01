@@ -8,6 +8,7 @@ import struct
 from collections.abc import Callable
 from io import BytesIO
 from itertools import pairwise
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
@@ -20,6 +21,8 @@ from music_assistant.helpers.scrobbler import ScrobblerConfig
 from tests import DOMAIN
 from tuneshine_scrobble import (
     ALL_TUNESHINES,
+    ARTWORK_CACHE_SIZE,
+    CLEAR_BUFFER_SECONDS,
     CONF_ARTWORK_ANIMATION,
     TuneshineDisplayOptions,
     TuneshineScrobbleHandler,
@@ -49,6 +52,7 @@ from tuneshine_scrobble.animations.parameters import (
     fit_artwork,
 )
 from tuneshine_scrobble.api import TuneshineApiError, TuneshineDevice
+from tuneshine_scrobble.errors import ArtworkCancelledError
 from tuneshine_scrobble.images import (
     ANIMATION_BUDGET,
     TuneshineImageError,
@@ -110,6 +114,11 @@ class _FakeMetadata:
         Image.new("RGB", (128, 64), color="red").save(output, format="PNG")
         return output.getvalue()
 
+    def get_image_url(self, image: object, *, prefer_proxy: bool = False) -> str:
+        """Return the URL the image object names."""
+        del prefer_proxy
+        return str(getattr(image, "url", "https://images.example/artwork.webp"))
+
 
 class _FakeMass:
     """Supply the metadata image and timer controllers used by the provider."""
@@ -156,26 +165,35 @@ class _FakeMass:
             task.cancel()
 
 
-def _report(
+def _report(  # noqa: PLR0913 - a readable test helper for the report fields
     *,
     is_playing: bool = True,
     userid: str = "user-1",
     player_id: str = "player-1",
     image_url: str | None = "https://images.example/cover.webp",
     uri: str = "library://track/1",
+    name: str = "Track",
+    version: str | None = "Live",
+    artist: str | None = "Artist",
+    album: str | None = "Album",
+    album_artist: str | None = None,
+    duration: float = 200,
+    seconds_played: int = 0,
+    fully_played: bool = False,
 ) -> MediaItemPlaybackProgressReport:
     """Build a track report for the handler."""
     return MediaItemPlaybackProgressReport(
         uri=uri,
         media_type=MediaType.TRACK,
-        name="Track",
-        version="Live",
-        artist="Artist",
-        album="Album",
+        name=name,
+        version=version,
+        artist=artist,
+        album=album,
+        album_artist=album_artist,
         image_url=image_url,
-        duration=200,
-        seconds_played=0,
-        fully_played=False,
+        duration=duration,
+        seconds_played=seconds_played,
+        fully_played=fully_played,
         is_playing=is_playing,
         userid=userid,
         player_id=player_id,
@@ -650,6 +668,230 @@ async def test_scrobbler_filters_are_applied() -> None:
     await handler.on_media_item_played(_report())
 
     assert device.payloads == []
+
+
+def test_stopped_displays_wait_five_seconds_before_clearing() -> None:
+    """The clear buffer gives the next track five seconds to take the display over."""
+    assert CLEAR_BUFFER_SECONDS == 5.0
+    assert ARTWORK_CACHE_SIZE == 10
+
+
+async def test_recent_artwork_is_reused_until_the_plugin_unloads() -> None:
+    """A track played again reuses its cached image, but an unload clears the cache."""
+    device = _RecordingDevice()
+    mass = _FakeMass()
+    handler = _handler(device, mass=mass)
+
+    await handler.on_media_item_played(_report())
+    first_image = device.images[-1]
+    await handler.on_media_item_played(_report(uri="library://track/2"))
+    await handler.on_media_item_played(_report())
+
+    assert len(mass.metadata.calls) == 2
+    assert device.images[-1] == first_image
+    assert device.payloads[-1]["itemId"] == "library://track/1"
+
+    await handler.clear_displays()
+    await handler.on_media_item_played(_report())
+
+    assert len(mass.metadata.calls) == 3
+
+
+async def test_artwork_cache_keeps_only_the_most_recent_tracks() -> None:
+    """The bounded cache drops the oldest track once it holds its full share."""
+    device = _RecordingDevice()
+    mass = _FakeMass()
+    handler = _handler(device, mass=mass)
+
+    for index in range(ARTWORK_CACHE_SIZE + 1):
+        await handler.on_media_item_played(
+            _report(
+                uri=f"library://track/{index}",
+                image_url=f"https://images.example/{index}.webp",
+            )
+        )
+
+    assert len(mass.metadata.calls) == ARTWORK_CACHE_SIZE + 1
+    await handler.on_media_item_played(
+        _report(uri="library://track/0", image_url="https://images.example/0.webp")
+    )
+    assert len(mass.metadata.calls) == ARTWORK_CACHE_SIZE + 2
+
+
+async def test_a_known_display_state_skips_the_device_state_request() -> None:
+    """A device whose last update is known is not asked for its `/state` again."""
+
+    class _StateCountingDevice(_RecordingDevice):
+        def __init__(self) -> None:
+            super().__init__()
+            self.state_calls = 0
+
+        async def playing_uri(self) -> str | None:
+            self.state_calls += 1
+            return self.shown_uri
+
+    device = _StateCountingDevice()
+    device.last_uri = "library://track/0"
+    device.shown_uri = "library://track/1"
+    handler = _handler(device)
+
+    await handler.on_media_item_played(_report())
+
+    assert device.state_calls == 0
+    assert [payload["itemId"] for payload in device.payloads] == ["library://track/1"]
+
+
+async def test_a_newer_track_abandons_stale_artwork_before_upload() -> None:
+    """Back-to-back track reports stop the stale artwork task without uploading it."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _BlockingMetadata(_FakeMetadata):
+        async def get_thumbnail(
+            self,
+            path: str,
+            provider: str,
+            size: int,
+            image_format: str,
+        ) -> bytes:
+            if path.endswith("/first.webp"):
+                started.set()
+                await release.wait()
+            return await super().get_thumbnail(path, provider, size, image_format)
+
+    device = _RecordingDevice()
+    mass = _FakeMass()
+    mass.metadata = _BlockingMetadata()
+    handler = _handler(device, mass=mass)
+
+    stale = asyncio.create_task(
+        handler.on_media_item_played(
+            _report(uri="library://track/1", image_url="https://images.example/first.webp")
+        )
+    )
+    await started.wait()
+    await asyncio.wait_for(
+        handler.on_media_item_played(
+            _report(uri="library://track/2", image_url="https://images.example/second.webp")
+        ),
+        timeout=2,
+    )
+    assert [payload["itemId"] for payload in device.payloads] == ["library://track/2"]
+
+    release.set()
+    await asyncio.wait_for(stale, timeout=2)
+    assert [payload["itemId"] for payload in device.payloads] == ["library://track/2"]
+    assert handler._in_flight == {}
+
+
+def test_every_animation_stops_when_its_track_is_cancelled() -> None:
+    """The animation builder and encoder check the cancellation token between steps."""
+    checks = 0
+
+    def is_cancelled() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks >= 4
+
+    with pytest.raises(ArtworkCancelledError):
+        encode_tuneshine_webp(_pattern_artwork(), animation="disc", is_cancelled=is_cancelled)
+
+
+def test_placeholder_generation_stops_when_its_track_is_cancelled() -> None:
+    """An unused placeholder stops instead of encoding an animation for a stale track."""
+    checks = 0
+
+    def is_cancelled() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks >= 4
+
+    with pytest.raises(ArtworkCancelledError):
+        get_placeholder_webp(
+            "Cancelled album",
+            "Artist",
+            animation="disc",
+            is_cancelled=is_cancelled,
+        )
+
+
+async def test_next_track_artwork_is_prefetched_near_the_end_and_reused() -> None:
+    """At 90 % of a track the next queued track's image is ready before it starts."""
+    device = _RecordingDevice()
+    mass = _FakeMass()
+    next_image = SimpleNamespace(url="https://images.example/next.webp")
+    next_media = SimpleNamespace(
+        uri="library://track/2",
+        media_type=MediaType.TRACK,
+        name="Next",
+        version=None,
+        artist_str="Next Artist",
+        artists=[SimpleNamespace(name="Next Artist")],
+        album=SimpleNamespace(name="Next Album"),
+        image=next_image,
+        duration=180,
+    )
+    next_item = SimpleNamespace(
+        available=True,
+        media_item=next_media,
+        image=None,
+        name="Next Artist - Next",
+        duration=180,
+        queue_item_id="item-2",
+        uri="library://track/2",
+    )
+    current_item = SimpleNamespace(uri="library://track/1", queue_item_id="item-1")
+    queue = SimpleNamespace(queue_id="queue-1", current_item=current_item)
+
+    class _Queues:
+        def get_active_queue(self, player_id: str) -> object | None:
+            return queue if player_id == "player-1" else None
+
+        def get_next_item(self, queue_id: str, cur_index: str) -> object | None:
+            if queue_id == "queue-1" and cur_index == "item-1":
+                return next_item
+            return None
+
+    mass.player_queues = _Queues()  # type: ignore[attr-defined]
+    handler = _handler(device, mass=mass)
+
+    await handler.on_media_item_played(_report())
+    calls_after_current = len(mass.metadata.calls)
+    await handler.on_media_item_played(_report(seconds_played=179))
+    assert len(mass.metadata.calls) == calls_after_current
+    assert not handler._prefetch_tracks
+
+    await handler.on_media_item_played(_report(seconds_played=180))
+    for _ in range(200):
+        if not handler._prefetch_tracks:
+            break
+        await asyncio.sleep(0.01)
+
+    assert not handler._prefetch_tracks
+    assert len(mass.metadata.calls) == calls_after_current + 1
+    assert mass.metadata.calls[-1][0] == "https://images.example/next.webp"
+    # preparing the next image does not upload it before its track starts
+    assert [payload["itemId"] for payload in device.payloads] == ["library://track/1"]
+
+    calls_before_next = len(mass.metadata.calls)
+    await handler.on_media_item_played(
+        _report(
+            uri="library://track/2",
+            name="Next",
+            version=None,
+            artist="Next Artist",
+            album="Next Album",
+            image_url="https://images.example/next.webp",
+            duration=180,
+        )
+    )
+
+    assert len(mass.metadata.calls) == calls_before_next
+    assert [payload["itemId"] for payload in device.payloads] == [
+        "library://track/1",
+        "library://track/2",
+    ]
+    assert device.payloads[-1]["trackName"] == "Next"
 
 
 def _webp_chunks(data: bytes) -> list[tuple[bytes, bytes]]:

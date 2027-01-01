@@ -15,6 +15,7 @@ that whole picture into the artwork.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -71,9 +72,12 @@ BLOCK_VALUES: Final[tuple[str, ...]] = (TOP_BLOCK, BOTTOM_BLOCK)
 # how many lines one block holds
 LINES_PER_BLOCK: Final[int] = 2
 
-# the font the plugin sets its text in, the character drawn for one the font has no glyph
-# for, and the character a line that is cut short to fit the artwork ends in
-_FONT_PATH: Final[Path] = Path(__file__).parent / "fonts" / "Tiny5.bdf"
+# the flattened font the plugin sets its text in: a PNG atlas of every glyph bitmap and
+# its metrics, packed by scripts/flatten_font.py, the character drawn for one the font has no
+# glyph for, and the character a line that is cut short to fit the artwork ends in
+_FONT_DIR: Final[Path] = Path(__file__).parent / "fonts"
+_FONT_ATLAS_PATH: Final[Path] = _FONT_DIR / "Tiny5.png"
+_FONT_METRICS_PATH: Final[Path] = _FONT_DIR / "Tiny5.json"
 _MISSING_GLYPH: Final[str] = "\ufffd"
 _ELLIPSIS: Final[str] = "…"
 
@@ -284,6 +288,7 @@ def _stack(
     return placed
 
 
+@lru_cache(maxsize=512)
 def _fit(text: str, room: int) -> str:
     """
     Return a line of text as far as it fits the room it has, cut short with an ellipsis.
@@ -311,6 +316,7 @@ def _width(text: str) -> int:
     return drawn.box[1] - drawn.box[0] + 1 if drawn else 0
 
 
+@lru_cache(maxsize=512)
 def _draw_line(text: str) -> _DrawnLine | None:
     """
     Return the pixels of a line of text and the box they cover.
@@ -323,18 +329,20 @@ def _draw_line(text: str) -> _DrawnLine | None:
     :returns: The pixels and their box, or None when the line leaves no ink at all.
     """
     font = _font()
+    pixels = font.atlas.load()
+    assert pixels is not None
     pen = 0
     points: list[tuple[int, int]] = []
     for character in text:
         glyph = font.glyphs.get(ord(character)) or font.glyphs.get(ord(_MISSING_GLYPH))
         if glyph is None:
             continue
-        points += [
+        points.extend(
             (pen + glyph.left + column, row - glyph.above)
-            for row, bits in enumerate(glyph.rows)
+            for row in range(glyph.height)
             for column in range(glyph.width)
-            if bits >> (glyph.width - 1 - column) & 1
-        ]
+            if pixels[glyph.atlas_x + column, glyph.atlas_y + row]
+        )
         pen += glyph.advance
     if not points:
         return None
@@ -467,7 +475,7 @@ def is_color(value: object) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class _Glyph:
-    """One glyph of the bitmap font."""
+    """One glyph of the flattened bitmap font: where its bitmap sits in the atlas."""
 
     # how far the pen moves over the glyph, in pixels
     advance: int
@@ -476,76 +484,35 @@ class _Glyph:
     # how many rows of the bitmap sit above the baseline
     above: int
     width: int
-    # one entry per row of the bitmap, the leftmost pixel in the highest bit of the width
-    rows: tuple[int, ...]
+    height: int
+    atlas_x: int
+    atlas_y: int
 
 
 @dataclass(frozen=True, slots=True)
 class _Font:
-    """A parsed bitmap font: its glyphs, by code point."""
+    """A flattened bitmap font: its glyph bitmaps, by code point."""
 
     glyphs: Mapping[int, _Glyph]
+    atlas: Image.Image
 
 
 @lru_cache(maxsize=1)
 def _font() -> _Font:
-    """Return the plugin's bitmap font, parsed the first time text is drawn."""
-    return _parse_bdf(_FONT_PATH)
-
-
-def _parse_bdf(path: Path) -> _Font:
-    """
-    Read the glyphs of a BDF font.
-
-    :param path: The BDF file to read.
-    """
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    glyphs: dict[int, _Glyph] = {}
-    index = 0
-    while index < len(lines):
-        if lines[index].strip().startswith("STARTCHAR "):
-            index = _read_glyph(lines, index + 1, glyphs)
-        else:
-            index += 1
-    return _Font(glyphs=glyphs)
-
-
-def _read_glyph(lines: Sequence[str], index: int, glyphs: dict[int, _Glyph]) -> int:
-    """
-    Read one glyph of a BDF font into the glyph table, and return the next line to read.
-
-    :param lines: Every line of the BDF file.
-    :param index: The first line after the glyph's STARTCHAR line.
-    :param glyphs: The glyph table to add the glyph to.
-    """
-    encoding = 0
-    box: tuple[int, int, int, int] | None = None
-    advance = 0
-    while index < len(lines) and not lines[index].strip().startswith("BITMAP"):
-        fields = lines[index].strip().split()
-        if fields[:1] == ["ENCODING"] and len(fields) > 1:
-            encoding = int(fields[1])
-        elif fields[:1] == ["BBX"] and len(fields) >= 5:
-            box = (int(fields[1]), int(fields[2]), int(fields[3]), int(fields[4]))
-        elif fields[:1] == ["DWIDTH"] and len(fields) > 1:
-            advance = int(fields[1])
-        index += 1
-    index += 1  # past the BITMAP line
-    if box is None:
-        return index
-    width, height, offset_x, offset_y = box
-    rows: list[int] = []
-    for _ in range(height):
-        text = lines[index].strip() if index < len(lines) else ""
-        index += 1
-        # a BDF row is left-aligned in whole bytes, so a narrow glyph sits in the high bits
-        rows.append(int(text, 16) >> (len(text) // 2 * 8 - width) if text else 0)
-    if advance:
-        glyphs[encoding] = _Glyph(
+    """Return the plugin's flattened bitmap font, loaded the first time text is drawn."""
+    with Image.open(_FONT_ATLAS_PATH) as source:
+        atlas = source.convert("L")
+    metrics = json.loads(_FONT_METRICS_PATH.read_text(encoding="utf-8"))
+    glyphs = {
+        int(encoding): _Glyph(
             advance=advance,
-            left=offset_x,
-            above=offset_y + height,
+            left=left,
+            above=above,
             width=width,
-            rows=tuple(rows),
+            height=height,
+            atlas_x=atlas_x,
+            atlas_y=atlas_y,
         )
-    return index + 1  # past the ENDCHAR line
+        for encoding, advance, left, above, width, height, atlas_x, atlas_y in metrics
+    }
+    return _Font(glyphs=glyphs, atlas=atlas)

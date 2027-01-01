@@ -20,11 +20,15 @@ Once installed, add it as a music source under **Settings > Music sources**.
 - Validates each device's `/openapi.json` and `/state` before adding it as a target.
 - On track start, crops and encodes the artwork as a 64x64 WebP with Music Assistant's thumbnail
   cache, and uploads the image bytes with the track metadata to `POST /image`.
-- A display is updated once per track. The device's own `/state` is checked first: a track the
-  device already shows is neither generated nor uploaded again.
-- Clears the display with `DELETE /image` a short moment after playback stops, so the Tuneshine
-  returns to its idle image. The short delay lets the next track take over the display first: a
-  track change moves straight from artwork to artwork, and a pause followed by a resume keeps the
+- A display is updated once per track. The plugin remembers what each device shows from its
+  connection state and successful updates, so a track the device already shows is neither
+  generated nor uploaded again.
+- Keeps the last ten track images in memory until the plugin unloads or reloads. Near the end of a
+  track it prepares the next queued track's image in the background, so starting that track only
+  has to upload it. A newer track abandons any artwork still being generated for an older one.
+- Clears the display with `DELETE /image` five seconds after playback stops, so the Tuneshine
+  returns to its idle image. The delay lets the next track take over the display first: a track
+  change moves straight from artwork to artwork, and a pause followed by a resume keeps the
   current artwork on the display.
 - Also clears the display when the plugin is removed or the Music Assistant server shuts down, so
   a Tuneshine is not left showing the last track until it is next updated. A device that cannot be
@@ -53,7 +57,7 @@ The album glyph is based on Lucide's
 2. Wait for mDNS discovery, then open the plugin's settings and pick the Tuneshine to use. The
    default, **All discovered Tuneshines**, sends every update to each device found.
 3. Play a track. The Tuneshine shows the artwork and metadata as soon as playback starts, and
-   returns to its idle image a couple of seconds after playback stops.
+   returns to its idle image five seconds after playback stops.
 
 If the selected device goes offline, updates are held for it rather than redirected to other
 devices. Select **All discovered Tuneshines** to send to whatever is currently on the network.
@@ -81,14 +85,22 @@ later, or that was not ready when the plugin loaded, is picked up without anothe
 check runs for mDNS: a device the network knows about but that did not answer when the plugin
 loaded is tried again, instead of waiting for its mDNS record to expire.
 
-A display is updated once per track. The device's own `/state` is checked first, so a track it
-already shows is neither generated nor uploaded again: a second report of the same track costs one
-short request, not a whole animation. That look is given only a few seconds and is not retried,
-so a device slow to answer never holds the artwork back; a device that cannot be asked is sent
-the track as usual. A device that is momentarily busy - it answers HTTP 408 or
-closes the connection while it decodes an image - is asked again, twice, with a growing pause
-before the update is given up on for that track. A device that mDNS reports gone but that still
-answers when asked directly is kept: a lost mDNS record does not take a working display away.
+A display is updated once per track. The plugin remembers the item each device shows from its
+connection check and successful updates, so a second report of the same track costs no request and
+no animation. A device whose current item is still unknown is asked for `/state` before its first
+update, so a track it already shows is neither generated nor uploaded again. That look is given
+only a few seconds and is not retried, so a device slow to answer never holds the artwork back; a
+device that cannot be asked is sent the track as usual. A device that is momentarily busy - it
+answers HTTP 408 or closes the connection while it decodes an image - is asked again, twice, with a
+growing pause before the update is given up on for that track. A device that mDNS reports gone but
+that still answers when asked directly is kept: a lost mDNS record does not take a working display
+away.
+
+Generated track images are kept in a small in-memory cache of the ten most recent tracks, including
+prefetched ones, and the cache is dropped when the plugin unloads or reloads. When playback reaches
+90 % of a track, the artwork of the next item in the playing queue is prepared in the background;
+it is not uploaded until that track actually starts. A report for a newer track cancels artwork
+still being generated for an older one instead of waiting for it or uploading it.
 
 With debug logging on, the plugin logs what each track cost end to end: how long the image took to
 generate, how long it took to upload to each device, how big the image is, and how long passed
@@ -132,10 +144,10 @@ artist on top, the year over the album below, with the block at the top at 70 % 
 one at the bottom at 50 %.
 
 The text is set in [Tiny5](https://github.com/Gissio/font_Tiny5), a free five-pixel bitmap font that
-ships with the plugin. Each letter is a set of whole pixels with no anti-aliasing, so the text stays
-crisp on an artwork that is only 64 pixels square. A line that is wider than the artwork is cut
-short and ends in an ellipsis, and a character the font has no glyph for is drawn as its missing
-glyph.
+ships with the plugin as a flattened PNG glyph atlas and its metrics, so it loads without parsing
+the BDF font. Each letter is a set of whole pixels with no anti-aliasing, so the text stays crisp on
+an artwork that is only 64 pixels square. A line that is wider than the artwork is cut short and
+ends in an ellipsis, and a character the font has no glyph for is drawn as its missing glyph.
 
 A line showing the year or the track number makes the plugin look the track up, since the playback
 report does not carry those. A track that cannot be looked up is drawn without that line.
@@ -220,10 +232,12 @@ The animation is baked into the uploaded image, so every track gets the same eff
 animation starts over on each track change. An animated WebP is larger than a still one (from about
 30 kB for the shine sweep to about 500 kB for the disc and pan at the finer frame rate, depending
 on the artwork) but well under the device's 768 kB limit, and the device needs no further requests
-to keep it playing. An animation is encoded at the best quality that comes inside a 512 kB
-budget, and a very detailed artwork is encoded at a lower quality to fit it. If even that is not
-enough every other frame is dropped, so an animation always fits the device. The album-placeholder
-glyph that is drawn for tracks without artwork gets the same animation.
+to keep it playing. WebP encoding uses the fastest effort setting, which is plenty for a 64-pixel
+display and keeps even the longest animations quickly generated. An animation is encoded at the
+best quality that comes inside a 512 kB budget, and a detailed artwork that overflows at high
+quality is searched down to a lower quality to fit it. If even that is not enough every other frame
+is dropped, so an animation always fits the device. The album-placeholder glyph that is drawn for
+tracks without artwork gets the same animation.
 
 Animations that zoom or turn the artwork (disc, pan, focus, zoom) sample the artwork at 256 pixels and
 shrink each frame to the 64-pixel output, so the motion is cut from real detail instead of an
@@ -270,6 +284,13 @@ uv run python scripts/make_animation_previews.py
 
 It writes the encoded animation, a 4x slowed copy, a labelled frame sheet and a GIF for every
 animation of two sample artworks into `previews/`.
+
+After changing `tuneshine_scrobble/fonts/Tiny5.bdf`, rebuild the flattened glyph atlas and its
+metrics with:
+
+```sh
+uv run python scripts/flatten_font.py
+```
 
 The tests do not require a physical Tuneshine device. The CI runs the same checks locally:
 

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
 
 from PIL import Image
+
+from tuneshine_scrobble.errors import ArtworkCancelledError
 
 from .parameters import (
     ARTWORK_SIZE,
@@ -99,12 +102,17 @@ class _Flake:
     twinkle_phase: float
 
 
-def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
+def build(
+    artwork: Image.Image,
+    params: Parameters,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> list[Image.Image]:
     """
     Build the frames of one snowing loop.
 
     :param artwork: The artwork, of any size; it is fitted to the artwork size.
     :param params: The parameters of the animation.
+    :param is_cancelled: A check for whether the frames are no longer wanted.
     :returns: Every frame of one loop.
     """
     image = fit_artwork(artwork, ARTWORK_SIZE)
@@ -114,6 +122,8 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     frames = motion_frames(params)
     snow: list[Image.Image] = []
     for index in range(frames):
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
         mask = Image.new("L", image.size)
         mask.putdata(_snow_values(width, height, flakes, index / frames))
         snow.append(Image.composite(white, image, mask))
@@ -211,19 +221,23 @@ def _flake_position(
 def _snow_values(width: int, height: int, flakes: list[_Flake], progress: float) -> list[int]:
     """Return the alpha of every pixel of the snow at a point in the loop."""
     values = [0.0] * (width * height)
+    exp = math.exp
     for flake in flakes:
         center_x, center_y, brightness = _flake_position(width, height, flake, progress)
         radius = flake.radius
         reach = math.ceil(radius * 2.5)
-        for pixel_y in range(
-            max(0, math.floor(center_y - reach)), min(height, math.ceil(center_y + reach) + 1)
-        ):
-            for pixel_x in range(math.floor(center_x - reach), math.ceil(center_x + reach) + 1):
-                # the flake drifts across the artwork's width, so its columns wrap
+        falloff = -2.2 / (radius * radius)
+        y_start = max(0, math.floor(center_y - reach))
+        y_end = min(height, math.ceil(center_y + reach) + 1)
+        x_start = math.floor(center_x - reach)
+        x_end = math.ceil(center_x + reach) + 1
+        for pixel_y in range(y_start, y_end):
+            delta_y_squared = (pixel_y + 0.5 - center_y) ** 2
+            row = pixel_y * width
+            for pixel_x in range(x_start, x_end):
                 delta_x = pixel_x + 0.5 - center_x
-                delta_y = pixel_y + 0.5 - center_y
-                distance = math.hypot(delta_x, delta_y)
-                value = brightness * math.exp(-((distance / radius) ** 2) * 2.2)
-                index = pixel_y * width + pixel_x % width
+                value = brightness * exp((delta_x * delta_x + delta_y_squared) * falloff)
+                # the flake drifts across the artwork's width, so its columns wrap
+                index = row + pixel_x % width
                 values[index] = max(values[index], value)
     return [round(min(1.0, value) * 255) for value in values]

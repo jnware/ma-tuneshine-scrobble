@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Final
 
 from PIL import Image
+
+from tuneshine_scrobble.errors import ArtworkCancelledError
 
 from .parameters import (
     ARTWORK_SIZE,
@@ -45,7 +48,11 @@ SETTINGS: Final[dict[str, Setting]] = {
 }
 
 
-def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
+def build(
+    artwork: Image.Image,
+    params: Parameters,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> list[Image.Image]:
     """
     Build the frames of one panning loop.
 
@@ -55,6 +62,7 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
 
     :param artwork: The artwork, of any size; it is cropped square at its own resolution.
     :param params: The parameters of the animation.
+    :param is_cancelled: A check for whether the frames are no longer wanted.
     :returns: Every frame of one lap.
     """
     view = ARTWORK_SIZE
@@ -73,6 +81,8 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     frames = motion_frames(params)
     lap: list[Image.Image] = []
     for index in range(frames):
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
         # clockwise from the top: angle 0 puts the view at top-center
         angle = 2 * math.pi * index / frames
         window_center_x = center + radius * math.sin(angle)
@@ -84,7 +94,7 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
                 (view, view),
                 Image.Transform.AFFINE,
                 (scale, 0, left, 0, scale, top),
-                resample=Image.Resampling.BICUBIC,
+                resample=Image.Resampling.BILINEAR,
             )
         )
     return lap

@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import colorsys
 import hashlib
-from collections.abc import Mapping
-from functools import lru_cache
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from io import BytesIO
+from threading import Lock
 
 from PIL import Image, ImageDraw, UnidentifiedImageError
 
 from .animations import ANIMATION_NONE, ANIMATIONS, parameters_for
 from .animations.parameters import ARTWORK_SIZE, SOURCE_SIZE, fit_artwork, frame_times, rest_ms
+from .errors import ArtworkCancelledError
 from .text import TrackText
 
 _MIN_CONTRAST_RATIO = 2.5
@@ -22,16 +25,27 @@ _MIN_COLOR_LIGHTNESS = 25
 _MAX_COLOR_LIGHTNESS = 80
 _FOREGROUND_HUE_OFFSETS = tuple(0.28 + index * 0.04 for index in range(12))
 _STILL_ENCODE_METHOD = 6
-_ANIMATION_ENCODE_METHOD = 4
-# The device refuses an image over 768 kB, so an animation is kept well inside that: the
-# best of these qualities that fits the budget is used, and an artwork detailed enough to
-# overflow even the lowest has every other frame dropped until it fits. The ladder stays
-# fine, because a big jump down in quality makes the encoder fold near-identical frames
-# into one long hold.
+# The fastest encoder effort is plenty for a 64-pixel display, and saves most of the time an
+# animation takes to encode: an upload is better served by a quick encode than a few kB less.
+_ANIMATION_ENCODE_METHOD = 0
+# The device refuses an image over 768 kB, so an animation is kept well inside that: a high
+# quality that fits the budget is used, and an artwork detailed enough to overflow even the
+# lowest has every other frame dropped until it fits. The ladder stays fine, because a big
+# jump down in quality makes the encoder fold near-identical frames into one long hold.
 ANIMATION_BUDGET = 512 * 1024
-# from the best quality to the smallest, in steps of five
-_ANIMATION_QUALITIES: tuple[int, ...] = tuple(range(100, 4, -5))
+# The qualities searched, from the best to the smallest: the first one that fits the
+# budget is used. The best fit is chosen from a short sample of frames before the one full
+# encode, so a detailed artwork usually needs only one full pass.
+_ANIMATION_QUALITIES: tuple[int, ...] = (95, 90, 80, 70, 60, 50, 40, 30, 20, 10)
+# frames sampled to estimate how large a full loop is at one quality
+_QUALITY_SAMPLE_FRAMES = 16
+# keep the sampled estimate this far under the budget, since a sample can come out a
+# little smaller than the loop it stands for
+_QUALITY_SAMPLE_MARGIN = 0.92
 RGBColor = tuple[int, int, int]
+_PLACEHOLDER_CACHE_SIZE = 256
+_placeholder_cache: OrderedDict[tuple[object, ...], bytes] = OrderedDict()
+_placeholder_lock = Lock()
 
 
 class TuneshineImageError(ValueError):
@@ -44,6 +58,7 @@ def encode_tuneshine_webp(
     animation: str = ANIMATION_NONE,
     tuned: Mapping[str, object] | None = None,
     text: TrackText | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> bytes:
     """
     Crop artwork to a square, draw its text, and encode it as a 64-pixel WebP.
@@ -55,47 +70,62 @@ def encode_tuneshine_webp(
     :param tuned: The tuned animation parameters, by their config key. Each is held within
         the range its setting allows; the rest keep the animation's defaults.
     :param text: The text of the track, or None for no text over the artwork.
+    :param is_cancelled: A check for whether the artwork is no longer wanted, called between
+        the expensive steps so a stale track stops early.
+    :raises ArtworkCancelledError: The check reported the artwork is no longer wanted.
     """
     try:
         with Image.open(BytesIO(image_data)) as source:
             artwork = source.convert("RGB")
     except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as err:
         raise TuneshineImageError("Artwork could not be converted to WebP") from err
+    _check_cancelled(is_cancelled)
     return _encode_artwork(
         artwork,
-        animation=animation,
-        tuned=tuned,
-        text=text,
-        message="Artwork could not be converted",
+        _EncodingOptions(
+            animation=animation,
+            tuned=tuned,
+            text=text,
+            message="Artwork could not be converted",
+            is_cancelled=is_cancelled,
+        ),
     )
 
 
-def _encode_artwork(
-    artwork: Image.Image,
-    *,
-    animation: str,
-    tuned: Mapping[str, object] | None,
-    text: TrackText | None,
-    message: str,
-) -> bytes:
+@dataclass(frozen=True, slots=True)
+class _EncodingOptions:
+    """How one artwork is turned into the WebP sent to a device."""
+
+    animation: str
+    tuned: Mapping[str, object] | None
+    text: TrackText | None
+    # the error message used when the image cannot be encoded
+    message: str
+    is_cancelled: Callable[[], bool] | None = None
+
+
+def _encode_artwork(artwork: Image.Image, options: _EncodingOptions) -> bytes:
     """
     Encode artwork as a still WebP or as an animation of every frame of one loop.
 
     :param artwork: The artwork at whatever size it was fetched. A still image is fitted
         to the artwork size. An animation receives the artwork at the source size, so one
         that zooms or turns samples real detail; it fits every frame to the artwork size.
-    :param animation: The animation to add to the artwork, or ``none`` for a still image.
-    :param tuned: The tuned animation parameters, by their config key.
-    :param text: The text of the track, or None for no text over the artwork.
-    :param message: The error message used when the image cannot be encoded.
+    :param options: How the artwork is encoded and what to call it when encoding fails.
     """
+    animation = options.animation
+    tuned = options.tuned
+    text = options.text
+    is_cancelled = options.is_cancelled
+    _check_cancelled(is_cancelled)
     if animation == ANIMATION_NONE:
         image = text_layer(fit_artwork(artwork, ARTWORK_SIZE), text)
+        _check_cancelled(is_cancelled)
         output = BytesIO()
         try:
             image.save(output, format="WEBP", quality=90, method=_STILL_ENCODE_METHOD)
         except (OSError, ValueError) as err:
-            raise TuneshineImageError(message) from err
+            raise TuneshineImageError(options.message) from err
         return output.getvalue()
     if (known := ANIMATIONS.get(animation)) is None:
         raise TuneshineImageError(f"Unknown animation: {animation}")
@@ -103,13 +133,16 @@ def _encode_artwork(
     # the animation owns every frame of the loop: it gets the artwork at the source size
     # and hands back frames at the artwork size, which are saved in one animated WebP
     source = fit_artwork(artwork, SOURCE_SIZE)
-    frames = known.builder(source, params)
+    _check_cancelled(is_cancelled)
+    frames = known.builder(source, params, is_cancelled)
+    _check_cancelled(is_cancelled)
     durations = frame_times(params)
     if text is not None and not text.is_empty:
         # The text stays fixed while the artwork moves under it, so one layer is cut and
         # laid over every frame of the loop: the text does not move along with the artwork,
         # and the lines are set once rather than once per frame.
         layer = text.layer(size=ARTWORK_SIZE)
+        _check_cancelled(is_cancelled)
         if layer is not None:
             frames = [_stamp(frame, layer) for frame in frames]
     if rest_ms(params) > 0:
@@ -117,10 +150,13 @@ def _encode_artwork(
         # again: they are the same picture held still for the rest plus one frame time, so
         # the hold is folded into one frame, which the encoder would do to it anyway
         frames, durations = _fold_rest(frames, durations)
+    _check_cancelled(is_cancelled)
     try:
-        data = _encode_animation(frames, durations, hold=rest_ms(params) > 0)
+        data = _encode_animation(
+            frames, durations, hold=rest_ms(params) > 0, is_cancelled=is_cancelled
+        )
     except (OSError, ValueError) as err:
-        raise TuneshineImageError(message) from err
+        raise TuneshineImageError(options.message) from err
     return data
 
 
@@ -175,7 +211,11 @@ def _fold_rest(
 
 
 def _encode_animation(
-    frames: list[Image.Image], durations: list[int], *, hold: bool = False
+    frames: list[Image.Image],
+    durations: list[int],
+    *,
+    hold: bool = False,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> bytes:
     """
     Encode one loop as an animated WebP that fits the device's image budget.
@@ -189,40 +229,110 @@ def _encode_animation(
     :param durations: How long each of those frames stays on screen, in milliseconds.
     :param hold: Whether the opening frame is the artwork held still, which is kept apart
         when the frames are thinned so the rest stays on the artwork it rests on.
+    :param is_cancelled: A check for whether the artwork is no longer wanted.
     """
     while True:
-        data = _encode_at_best_quality(frames, durations)
+        _check_cancelled(is_cancelled)
+        data = _encode_at_best_quality(frames, durations, is_cancelled=is_cancelled)
         if len(data) <= ANIMATION_BUDGET or len(frames) <= 1:
             return data
         # every quality overflowed: drop every other frame and try the qualities again
         frames, durations = _thin_frames(frames, durations, hold=hold)
 
 
-def _encode_at_best_quality(frames: list[Image.Image], durations: list[int]) -> bytes:
+def _encode_at_best_quality(
+    frames: list[Image.Image],
+    durations: list[int],
+    *,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> bytes:
     """
-    Encode one loop at the highest quality that comes within the animation budget.
+    Encode one loop at a high quality that comes within the animation budget.
 
-    An encode is expensive, so the ladder is searched in halves rather than walked from
-    best to worst: the encoded size grows with the quality, so the best fit is found in a
-    handful of encodes instead of one per rung.
+    A full encode is expensive, so the best fitting quality is predicted from a short
+    sample of frames first, then the whole loop is encoded once at that quality. The
+    encoded size grows with the quality, so the sample ladder is searched in halves. If
+    the full loop still overflows, the lower qualities are searched with full encodes.
 
     :param frames: The frames of one loop.
     :param durations: How long each of those frames stays on screen, in milliseconds.
+    :param is_cancelled: A check for whether the artwork is no longer wanted.
     """
-    low, high = 0, len(_ANIMATION_QUALITIES) - 1
+    start = _choose_quality(frames, durations, is_cancelled=is_cancelled)
+    _check_cancelled(is_cancelled)
+    data = _encode_at_quality(frames, durations, _ANIMATION_QUALITIES[start])
+    if len(data) <= ANIMATION_BUDGET:
+        return data
+    low, high = start + 1, len(_ANIMATION_QUALITIES) - 1
     best: bytes | None = None
+    smallest = data
+    while low <= high:
+        _check_cancelled(is_cancelled)
+        middle = (low + high) // 2
+        candidate = _encode_at_quality(frames, durations, _ANIMATION_QUALITIES[middle])
+        if len(candidate) <= ANIMATION_BUDGET:
+            best = candidate
+            high = middle - 1
+        else:
+            if len(candidate) < len(smallest):
+                smallest = candidate
+            low = middle + 1
+    if best is None:
+        # every quality overflows: the smallest this loop gets is used, and thinned next
+        return smallest
+    return best
+
+
+def _choose_quality(
+    frames: list[Image.Image],
+    durations: list[int],
+    *,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> int:
+    """
+    Return the index of the highest quality whose sampled scale stays in the budget.
+
+    :param frames: The frames of one loop.
+    :param durations: How long each of those frames stays on screen, in milliseconds.
+    :param is_cancelled: A check for whether the artwork is no longer wanted.
+    """
+    if len(frames) <= _QUALITY_SAMPLE_FRAMES:
+        return 0
+    step = (len(frames) - 1) / (_QUALITY_SAMPLE_FRAMES - 1)
+    indices = [round(index * step) for index in range(_QUALITY_SAMPLE_FRAMES)]
+    sample = [frames[index] for index in indices]
+    times = [durations[index] for index in indices]
+    target = ANIMATION_BUDGET * _QUALITY_SAMPLE_MARGIN
+
+    def fits(quality_index: int) -> bool:
+        _check_cancelled(is_cancelled)
+        encoded = _encode_at_quality(sample, times, _ANIMATION_QUALITIES[quality_index])
+        estimated = len(encoded) * len(frames) / len(sample)
+        return estimated <= target
+
+    if fits(0):
+        return 0
+    low, high = 1, len(_ANIMATION_QUALITIES) - 1
+    best = len(_ANIMATION_QUALITIES) - 1
     while low <= high:
         middle = (low + high) // 2
-        data = _encode_at_quality(frames, durations, _ANIMATION_QUALITIES[middle])
-        if len(data) <= ANIMATION_BUDGET:
-            best = data
+        if fits(middle):
+            best = middle
             high = middle - 1
         else:
             low = middle + 1
-    if best is None:
-        # every quality overflows: the lowest is the smallest this loop gets
-        best = _encode_at_quality(frames, durations, _ANIMATION_QUALITIES[-1])
     return best
+
+
+def _check_cancelled(is_cancelled: Callable[[], bool] | None) -> None:
+    """
+    Raise when the artwork is no longer wanted.
+
+    :param is_cancelled: A check for whether the artwork is no longer wanted, or None.
+    :raises ArtworkCancelledError: The check reported the artwork is no longer wanted.
+    """
+    if is_cancelled is not None and is_cancelled():
+        raise ArtworkCancelledError
 
 
 def _encode_at_quality(frames: list[Image.Image], durations: list[int], quality: int) -> bytes:
@@ -343,14 +453,14 @@ def _bright_color_candidates(hue: float, saturation: float) -> list[tuple[RGBCol
     return candidates
 
 
-@lru_cache(maxsize=256)
-def get_placeholder_webp(
+def get_placeholder_webp(  # noqa: PLR0913 - the public settings mirror encode_tuneshine_webp
     album: str | None,
     artist: str | None,
     *,
     animation: str = ANIMATION_NONE,
     tuned: tuple[tuple[str, object], ...] = (),
     text: TrackText | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> bytes:
     """
     Draw the UI's Lucide Disc3 placeholder over deterministic album colors.
@@ -361,7 +471,15 @@ def get_placeholder_webp(
     :param tuned: The tuned animation parameters as hashable key/value pairs, by their
         config key, so the cache tells apart placeholders drawn with different tuning.
     :param text: The text of the track, or None for no text over the placeholder.
+    :param is_cancelled: A check for whether the artwork is no longer wanted.
+    :raises ArtworkCancelledError: The check reported the artwork is no longer wanted.
     """
+    key: tuple[object, ...] = (album, artist, animation, tuple(tuned), text)
+    with _placeholder_lock:
+        if (cached := _placeholder_cache.get(key)) is not None:
+            _placeholder_cache.move_to_end(key)
+            return cached
+    _check_cancelled(is_cancelled)
     background, foreground = get_album_colors(album, artist)
     size = ARTWORK_SIZE * _UPSCALE
     center = size / 2
@@ -408,13 +526,24 @@ def get_placeholder_webp(
     )
 
     artwork = image.resize((SOURCE_SIZE, SOURCE_SIZE), Image.Resampling.LANCZOS)
-    return _encode_artwork(
+    _check_cancelled(is_cancelled)
+    data = _encode_artwork(
         artwork,
-        animation=animation,
-        tuned=dict(tuned),
-        text=text,
-        message="Album placeholder could not be encoded",
+        _EncodingOptions(
+            animation=animation,
+            tuned=dict(tuned),
+            text=text,
+            message="Album placeholder could not be encoded",
+            is_cancelled=is_cancelled,
+        ),
     )
+    _check_cancelled(is_cancelled)
+    with _placeholder_lock:
+        _placeholder_cache[key] = data
+        _placeholder_cache.move_to_end(key)
+        while len(_placeholder_cache) > _PLACEHOLDER_CACHE_SIZE:
+            _placeholder_cache.popitem(last=False)
+    return data
 
 
 def _hls_to_rgb(hue: float, lightness: float, saturation: float) -> RGBColor:

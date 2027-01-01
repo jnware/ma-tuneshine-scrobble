@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Final
 
 from PIL import Image, ImageFilter
+
+from tuneshine_scrobble.errors import ArtworkCancelledError
 
 from .parameters import (
     ARTWORK_SIZE,
@@ -53,12 +56,17 @@ SETTINGS: Final[dict[str, Setting]] = {
 }
 
 
-def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
+def build(
+    artwork: Image.Image,
+    params: Parameters,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> list[Image.Image]:
     """
     Build the frames of one camera focus loop.
 
     :param artwork: The artwork, of any size; it is fitted to the artwork size.
     :param params: The parameters of the animation.
+    :param is_cancelled: A check for whether the frames are no longer wanted.
     :returns: The sharp artwork followed by the hunting frames.
     """
     image = fit_artwork(artwork, ARTWORK_SIZE)
@@ -67,6 +75,8 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     frames = motion_frames(params)
     hunt = []
     for index in range(frames):
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
         progress = (index + 1) / (frames + 1)
         depth = _hunt_depth(progress)
         frame = _zoom(image, 1 + zoom * depth) if zoom else image.copy()

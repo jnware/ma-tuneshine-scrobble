@@ -973,6 +973,25 @@ async def test_the_uploaded_artwork_of_a_track_carries_its_text() -> None:
     assert frame.crop((0, 0, 64, 8)) != reference.crop((0, 0, 64, 8))
 
 
+async def test_with_the_text_switch_off_no_track_text_is_prepared() -> None:
+    """The artwork path does not build track text or look anything up while text is off."""
+    device = _RecordingDevice()
+    handler = _handler(
+        device,
+        display=TuneshineDisplayOptions(text=text_overlay({CONF_TEXT_ENABLED: False})),
+    )
+
+    async def _unexpected_text(report: MediaItemPlaybackProgressReport) -> TrackText:
+        del report
+        raise AssertionError("text must not be prepared when its switch is off")
+
+    handler._track_text = _unexpected_text  # type: ignore[method-assign]
+
+    await handler.on_media_item_played(_report())
+
+    assert [payload["itemId"] for payload in device.payloads] == ["library://track/1"]
+
+
 async def test_switching_the_text_off_sends_the_artwork_without_any() -> None:
     """With the switch off, the artwork goes out exactly as it would without the feature."""
     device = _RecordingDevice()

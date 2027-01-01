@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Final
 
 from PIL import Image
+
+from tuneshine_scrobble.errors import ArtworkCancelledError
 
 from .parameters import (
     ARTWORK_SIZE,
@@ -55,12 +58,16 @@ SETTINGS: Final[dict[str, Setting]] = {
 # the loop rather than popping on at full strength.
 _DOT_APPEARS_AT: Final[float] = 2.0
 _DOT_FADE: Final[float] = 0.05
-# Frames are composed at this multiple of the artwork size and only then shrunk back down,
-# so the copy grows in steps smaller than one output pixel and its edges stay smooth.
-_WORK_SCALE: Final[int] = 4
+# Frames are resized straight to the artwork size; each frame's box is cut from the source
+# artwork at its full resolution before it is shrunk, so the zoom samples real detail.
+_FRAME_RESAMPLE: Final[Image.Resampling] = Image.Resampling.BILINEAR
 
 
-def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
+def build(
+    artwork: Image.Image,
+    params: Parameters,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> list[Image.Image]:
     """
     Build the frames of one center zoom loop.
 
@@ -71,11 +78,11 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
 
     :param artwork: The artwork, of any size; it is cropped square at its own resolution.
     :param params: The parameters of the animation.
+    :param is_cancelled: A check for whether the frames are no longer wanted.
     :returns: Every frame of one loop.
     """
     view = ARTWORK_SIZE
     zoom = params[ZOOM]
-    work = view * _WORK_SCALE
     enlarged = view * zoom
     source_size = max(round(enlarged), min(artwork.size), SOURCE_SIZE)
     source = fit_artwork(artwork, source_size)
@@ -85,21 +92,24 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
     appears_at = math.log(_DOT_APPEARS_AT) / math.log(zoom)
     dot_ratio = params[SIZE] / view
 
+    cover = source.resize((view, view), _FRAME_RESAMPLE)
     frames = motion_frames(params)
     motion: list[Image.Image] = []
     for index in range(frames):
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
         # the moving part runs from no zoom to the full zoom, so it opens on the plain artwork
         # and closes on the copy at full size, which is that same artwork again
         progress = index / max(1, frames - 1)
         half = source_size / (2 * zoom**progress)
         frame = source.resize(
-            (work, work),
-            Image.Resampling.LANCZOS,
+            (view, view),
+            _FRAME_RESAMPLE,
             box=(center - half, center - half, center + half, center + half),
         )
         if progress >= appears_at:
-            frame = _with_dot(frame, source, progress, appears_at, dot_ratio)
-        motion.append(frame.resize((view, view), Image.Resampling.LANCZOS))
+            frame = _with_dot(frame, cover, progress, appears_at, dot_ratio)
+        motion.append(frame)
     # a loop that rests holds the full artwork still, which is the frame it opens with and
     # the frame the moving part closes on
     return loop_frames(motion[0], motion, params)
@@ -107,7 +117,7 @@ def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
 
 def _with_dot(
     frame: Image.Image,
-    source: Image.Image,
+    cover: Image.Image,
     progress: float,
     appears_at: float,
     dot_ratio: float,
@@ -121,14 +131,14 @@ def _with_dot(
     rather than popping.
 
     :param frame: The zoomed view of the artwork for this frame.
-    :param source: The artwork at its source size, which the copy is cut from.
+    :param cover: The whole artwork at the artwork size, which the copy is cut from.
     :param progress: How far through the loop the frame is, from 0 to 1.
     :param appears_at: The progress at which the copy first appears.
     :param dot_ratio: The copy's first diameter as a fraction of the frame.
     """
     grew = (progress - appears_at) / (1 - appears_at)
     diameter = max(1, round(frame.width * dot_ratio ** (1 - grew)))
-    dot = source.resize((diameter, diameter), Image.Resampling.LANCZOS)
+    dot = cover.resize((diameter, diameter), _FRAME_RESAMPLE)
     with_dot = frame.copy()
     offset = (frame.width - diameter) // 2
     with_dot.paste(dot, (offset, offset))

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
 
 from PIL import Image
+
+from tuneshine_scrobble.errors import ArtworkCancelledError
 
 from .parameters import (
     ARTWORK_SIZE,
@@ -68,20 +71,33 @@ _SWEEP_START: Final[float] = 0.10
 _SWEEP_END: Final[float] = 0.95
 
 
-def build(artwork: Image.Image, params: Parameters) -> list[Image.Image]:
+def build(
+    artwork: Image.Image,
+    params: Parameters,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> list[Image.Image]:
     """
     Build the frames of one shine loop.
 
     :param artwork: The artwork, of any size; it is fitted to the artwork size.
     :param params: The parameters of the animation.
+    :param is_cancelled: A check for whether the frames are no longer wanted.
     :returns: The plain artwork followed by the sweeping frames.
     """
     image = fit_artwork(artwork, ARTWORK_SIZE)
-    sweep = _Sweep(image, params[SIZE])
+    sweep = _Sweep(image, params[SIZE], _offsets(image.size))
     frames = motion_frames(params)
-    return loop_frames(
-        image.copy(), [sweep.frame(index, frames) for index in range(frames)], params
-    )
+    motion: list[Image.Image] = []
+    for index in range(frames):
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
+        motion.append(sweep.frame(index, frames))
+    return loop_frames(image.copy(), motion, params)
+
+
+def _offsets(size: tuple[int, int]) -> tuple[float, ...]:
+    """Return how far every pixel of an artwork of this size lies along the sweep axis."""
+    return tuple(x * _NORMAL_X + y * _NORMAL_Y for y in range(size[1]) for x in range(size[0]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,17 +106,13 @@ class _Sweep:
 
     image: Image.Image
     half_width: float
+    # how far every pixel of the artwork lies along the sweep axis
+    offsets: tuple[float, ...]
 
     @property
     def core_width(self) -> float:
         """Return the half width of the band's brighter core, in pixels."""
         return self.half_width * _CORE_RATIO
-
-    @property
-    def offsets(self) -> tuple[float, ...]:
-        """Return how far every pixel of the artwork lies along the sweep axis."""
-        size = self.image.size
-        return tuple(x * _NORMAL_X + y * _NORMAL_Y for y in range(size[1]) for x in range(size[0]))
 
     def frame(self, index: int, frames: int) -> Image.Image:
         """

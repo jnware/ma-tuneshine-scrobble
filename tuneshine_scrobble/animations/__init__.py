@@ -19,7 +19,9 @@ ANIMATION_NONE: Final[str] = "none"
 
 # An animation builder draws every frame of one loop from the artwork and its parameters,
 # the frame shown first included.
-AnimationBuilder = Callable[["Image.Image", "Parameters"], list["Image.Image"]]
+AnimationBuilder = Callable[
+    ["Image.Image", "Parameters", Callable[[], bool] | None], list["Image.Image"]
+]
 
 
 @dataclass(frozen=True, slots=True)

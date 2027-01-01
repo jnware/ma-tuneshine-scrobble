@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from ipaddress import IPv6Address
 from typing import TYPE_CHECKING, Final, cast, override
@@ -18,6 +19,8 @@ from music_assistant_models.errors import (
     MediaNotFoundError,
     MusicAssistantError,
 )
+from music_assistant_models.media_items import Album
+from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
 from zeroconf import ServiceStateChange
 
 from music_assistant.helpers.scrobbler import ScrobblerConfig
@@ -32,6 +35,7 @@ from .animations import (
     settings_of,
 )
 from .api import TuneshineApiError, TuneshineDevice
+from .errors import ArtworkCancelledError
 from .images import TuneshineImageError, encode_tuneshine_webp, get_placeholder_webp
 from .text import (
     METADATA_ALBUM,
@@ -54,8 +58,9 @@ from .text_settings import (
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
-    from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
+    from music_assistant_models.media_items import MediaItemImage
     from music_assistant_models.provider import ProviderManifest
+    from music_assistant_models.queue_item import QueueItem
     from zeroconf.asyncio import AsyncServiceInfo
 
     from music_assistant import MusicAssistant
@@ -77,8 +82,17 @@ MDNS_FIND_TIMEOUT: Final[float] = 2.0
 DEFAULT_DEVICE_PORT: Final[int] = 80
 
 # Seconds to wait before clearing a stopped display, so a quick track change
-# transitions smoothly instead of flashing blank between artwork updates.
-CLEAR_BUFFER_SECONDS: Final[float] = 2.0
+# transitions smoothly instead of flashing blank between artwork updates. The server reports
+# playback progress every 30 seconds, so a few seconds of slack costs nothing.
+CLEAR_BUFFER_SECONDS: Final[float] = 5.0
+
+# How many recently generated track images are kept in memory, so a track played again or
+# prefetched before its playback starts needs no new download, rendering or upload encode.
+ARTWORK_CACHE_SIZE: Final[int] = 10
+
+# The share of a track that has played when the artwork of the next queued track is prepared
+# in the background, so starting it only has to upload the image.
+PREFETCH_THRESHOLD: Final[float] = 0.9
 
 # The most time an unload may spend clearing displays: the server waits for every provider
 # to unload, and a device that no longer answers must not hold the shutdown up.
@@ -525,6 +539,21 @@ class TuneshineScrobbleProvider(PluginProvider):
         return self._devices.get(hardware_id) if hardware_id is not None else None
 
 
+def _first_name(items: object) -> str | None:
+    """Return the name of the first item of an artist list, if there is one."""
+    if not isinstance(items, list) or not items:
+        return None
+    name = getattr(items[0], "name", None)
+    return name if isinstance(name, str) else None
+
+
+def _album_artist(album: object) -> str | None:
+    """Return the album artist of an album item, as a playback report carries it."""
+    if not isinstance(album, Album):
+        return None
+    return album.artist_str or None
+
+
 class TuneshineScrobbleHandler:
     """Apply scrobbler filters and update selected devices once per active track."""
 
@@ -543,7 +572,11 @@ class TuneshineScrobbleHandler:
         self.devices = devices
         self.mass = mass
         self.display = display or TuneshineDisplayOptions()
-        self._in_flight: set[tuple[str, str]] = set()
+        self._in_flight: dict[tuple[str, str], _InFlightTrack] = {}
+        self._artwork_cache: OrderedDict[tuple[object, ...], tuple[bytes, bool]] = OrderedDict()
+        self._prefetch_tasks: dict[tuple[object, ...], asyncio.Task[None]] = {}
+        self._prefetch_tracks: dict[tuple[object, ...], _InFlightTrack] = {}
+        self._last_playing_uri: str | None = None
         self._missing_target_logged = False
 
     async def on_media_item_played(self, report: MediaItemPlaybackProgressReport) -> None:
@@ -552,6 +585,8 @@ class TuneshineScrobbleHandler:
         if not self._is_eligible_report(report):
             return
 
+        track_changed = self._last_playing_uri != report.uri
+        self._last_playing_uri = report.uri
         devices = self._resolve_target_devices()
         if not devices:
             return
@@ -564,6 +599,29 @@ class TuneshineScrobbleHandler:
                     self._schedule_clear(device, report.uri)
             return
 
+        await self._handle_playing(report, devices, started=started, track_changed=track_changed)
+
+    async def _handle_playing(
+        self,
+        report: MediaItemPlaybackProgressReport,
+        devices: list[TuneshineDevice],
+        *,
+        started: float,
+        track_changed: bool,
+    ) -> None:
+        """
+        Update the devices with a track that is playing.
+
+        :param report: The playback report of the track.
+        :param devices: The devices the track could be sent to.
+        :param started: The monotonic time the playback report was received at.
+        :param track_changed: Whether this report names another track than the previous one.
+        """
+        # A newer track supersedes any artwork still being generated for an older one: the
+        # stale task stops at its next checkpoint instead of uploading artwork that is
+        # already out of date.
+        self._cancel_stale_updates(report.uri, track_changed=track_changed)
+
         # A track is playing again: drop any pending clear, so the artwork of the next
         # track replaces the current one without the display ever going idle.
         for device in devices:
@@ -573,13 +631,46 @@ class TuneshineScrobbleHandler:
         # before anything is generated, so a second report of the same track, which the
         # server sends every so often, neither generates nor uploads it again.
         waiting, claimed = self._claim_track_updates(devices, report.uri)
-        if not waiting:
+        if waiting:
+            track = _InFlightTrack(uri=report.uri)
+            for key in claimed:
+                self._in_flight[key] = track
+            try:
+                await self._send_track(
+                    report, waiting, started=started, is_cancelled=lambda: track.cancelled
+                )
+            finally:
+                for key in claimed:
+                    if self._in_flight.get(key) is track:
+                        del self._in_flight[key]
+
+        # Near the end of a track, prepare the next queued track's artwork in the
+        # background, so the next report only has to upload the ready image.
+        self._maybe_prefetch_next(report)
+
+    def _cancel_stale_updates(self, uri: str, *, track_changed: bool) -> None:
+        """
+        Abandon artwork generation of tracks other than the one now playing.
+
+        :param uri: The track that is now playing.
+        :param track_changed: Whether this report names another track than the previous one.
+            A periodic report of the same track keeps the prefetch of the next track alive.
+        """
+        for key, track in list(self._in_flight.items()):
+            if track.uri == uri:
+                continue
+            track.cancelled = True
+            del self._in_flight[key]
+        if not track_changed:
             return
-        self._in_flight.update(claimed)
-        try:
-            await self._send_track(report, waiting, started=started)
-        finally:
-            self._in_flight.difference_update(claimed)
+        for prefetch_key, track in list(self._prefetch_tracks.items()):
+            if track.uri == uri:
+                continue
+            track.cancelled = True
+            task = self._prefetch_tasks.pop(prefetch_key, None)
+            if task is not None and not task.done():
+                task.cancel()
+            del self._prefetch_tracks[prefetch_key]
 
     def _claim_track_updates(
         self, devices: list[TuneshineDevice], uri: str
@@ -612,6 +703,7 @@ class TuneshineScrobbleHandler:
         devices: list[TuneshineDevice],
         *,
         started: float,
+        is_cancelled: Callable[[], bool],
     ) -> None:
         """
         Generate the artwork of a track once and hand it to the devices that need it.
@@ -619,26 +711,35 @@ class TuneshineScrobbleHandler:
         :param report: The playback report of the track.
         :param devices: The devices that will be sent the track.
         :param started: The monotonic time the playback report was received at.
+        :param is_cancelled: A check for whether a newer track has superseded this one.
         """
         pending = await self._devices_not_showing(devices, report.uri)
-        if not pending:
+        if not pending or is_cancelled():
             return
 
         artwork_started = time.monotonic()
-        image_data, has_artwork = await self._load_artwork(report)
+        try:
+            image_data, has_artwork = await self._load_artwork(report, is_cancelled=is_cancelled)
+        except ArtworkCancelledError:
+            self.logger.debug("Abandoned stale artwork for track %s", report.uri)
+            return
+        if is_cancelled():
+            return
         metrics = _UpdateMetrics(
             image_bytes=len(image_data),
             generated_ms=(time.monotonic() - artwork_started) * 1000,
             received=started,
         )
         metadata = self._track_metadata(report, include_image_url=has_artwork)
-        await asyncio.gather(
-            *(
-                self._update_device(device, report.uri, metadata, image_data, metrics)
-                for device in pending
-            )
-        )
-        self._log_round_trip(len(pending), metrics)
+
+        async def _update_if_current(device: TuneshineDevice) -> None:
+            if is_cancelled():
+                return
+            await self._update_device(device, report.uri, metadata, image_data, metrics)
+
+        await asyncio.gather(*(_update_if_current(device) for device in pending))
+        if not is_cancelled():
+            self._log_round_trip(len(pending), metrics)
 
     async def _devices_not_showing(
         self, devices: list[TuneshineDevice], uri: str
@@ -646,18 +747,26 @@ class TuneshineScrobbleHandler:
         """
         Return the devices whose current state does not already show the track.
 
-        A device that reports the track itself needs neither the artwork nor the upload:
-        sending it again would only take the one connection it serves away from its own
-        work and start the animation over. A device that cannot be asked counts as not
-        showing the track, so a status that cannot be read never leaves a display behind.
+        A device whose state is already known from a connection or an earlier update is
+        trusted without asking it again: only a device whose display is still unknown is
+        checked against its ``/state``. A device that reports the track itself needs neither
+        the artwork nor the upload: sending it again would only take the one connection it
+        serves away from its own work and start the animation over. A device that cannot be
+        asked counts as not showing the track, so a status that cannot be read never leaves
+        a display behind.
 
         :param devices: The devices the track could be sent to.
         :param uri: The track that is playing.
         """
-        shown = await asyncio.gather(*(device.playing_uri() for device in devices))
+        unknown = [device for device in devices if device.last_uri is None]
+        shown = await asyncio.gather(*(device.playing_uri() for device in unknown))
+        current_for = {id(device): current for device, current in zip(unknown, shown, strict=True)}
         pending: list[TuneshineDevice] = []
-        for device, current in zip(devices, shown, strict=True):
-            if current == uri:
+        for device in devices:
+            if device.last_uri is not None:
+                pending.append(device)
+                continue
+            if current_for[id(device)] == uri:
                 device.last_uri = uri
                 self.logger.debug(
                     "Tuneshine %s already plays track %s: not sending it again",
@@ -728,6 +837,7 @@ class TuneshineScrobbleHandler:
         logged and skipped, and the whole attempt is bounded, so a silent device never delays
         the shutdown of the server.
         """
+        self.clear_caches()
         for hardware_id in self.devices:
             self.cancel_clear(hardware_id)
         try:
@@ -744,6 +854,20 @@ class TuneshineScrobbleHandler:
                 "Clearing Tuneshine displays on unload took longer than %s seconds",
                 CLEAR_ON_UNLOAD_TIMEOUT,
             )
+
+    def clear_caches(self) -> None:
+        """Drop cached artwork and stop any background prefetch, as on unload or reload."""
+        self._artwork_cache.clear()
+        for track in self._in_flight.values():
+            track.cancelled = True
+        for track in self._prefetch_tracks.values():
+            track.cancelled = True
+        for task in self._prefetch_tasks.values():
+            task.cancel()
+        self._in_flight.clear()
+        self._prefetch_tasks.clear()
+        self._prefetch_tracks.clear()
+        self._last_playing_uri = None
 
     async def _clear_on_unload(self, device: TuneshineDevice) -> None:
         """Clear the display of one device while unloading, never raising."""
@@ -787,40 +911,107 @@ class TuneshineScrobbleHandler:
             device.last_uri = None
             self.logger.debug("Cleared Tuneshine %s after track %s stopped", device.name, uri)
 
-    async def _load_artwork(self, report: MediaItemPlaybackProgressReport) -> tuple[bytes, bool]:
+    def _artwork_cache_key(self, report: MediaItemPlaybackProgressReport) -> tuple[object, ...]:
+        """
+        Return the cache key of one track's artwork under the current display settings.
+
+        :param report: The playback report of the track.
+        """
+        track = (
+            report.uri,
+            report.name,
+            report.version,
+            report.artist,
+            report.album,
+            report.album_artist,
+            report.duration,
+            report.image_url,
+        )
+        return (track, self.display.animation, self.display.tuned, self.display.text)
+
+    def _cached_artwork(self, key: tuple[object, ...]) -> tuple[bytes, bool] | None:
+        """
+        Return cached artwork for a key, marking it as recently used.
+
+        :param key: The cache key of the artwork.
+        """
+        cached = self._artwork_cache.get(key)
+        if cached is not None:
+            self._artwork_cache.move_to_end(key)
+        return cached
+
+    def _remember_artwork(self, key: tuple[object, ...], value: tuple[bytes, bool]) -> None:
+        """
+        Keep a track's artwork in the small LRU cache, dropping the oldest beyond its size.
+
+        :param key: The cache key of the artwork.
+        :param value: The WebP image data and whether it is the track's own artwork.
+        """
+        self._artwork_cache[key] = value
+        self._artwork_cache.move_to_end(key)
+        while len(self._artwork_cache) > ARTWORK_CACHE_SIZE:
+            self._artwork_cache.popitem(last=False)
+
+    async def _load_artwork(
+        self,
+        report: MediaItemPlaybackProgressReport,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[bytes, bool]:
         """
         Fetch and encode the artwork of a track, falling back to a generated placeholder.
 
+        Recently generated artwork is reused, and a background prefetch for the track is
+        awaited rather than generated a second time.
+
         :param report: The playback report of the track.
+        :param is_cancelled: A check for whether the artwork is no longer wanted.
         :returns: The WebP image data and whether it is the track's artwork (False when the
             placeholder was drawn).
+        :raises ArtworkCancelledError: The check reported the artwork is no longer wanted.
         """
-        text = await self._track_text(report)
+        key = self._artwork_cache_key(report)
+        if (cached := self._cached_artwork(key)) is not None:
+            return cached
+        task = self._prefetch_tasks.get(key)
+        if task is not None and task is not asyncio.current_task():
+            while not task.done():
+                if is_cancelled is not None and is_cancelled():
+                    raise ArtworkCancelledError
+                await asyncio.wait({task}, timeout=0.05)
+            if (cached := self._cached_artwork(key)) is not None:
+                return cached
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
+        result = await self._generate_artwork(report, is_cancelled=is_cancelled)
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
+        self._remember_artwork(key, result)
+        return result
+
+    async def _generate_artwork(
+        self,
+        report: MediaItemPlaybackProgressReport,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[bytes, bool]:
+        """
+        Download and encode the artwork of a track, or draw its placeholder.
+
+        :param report: The playback report of the track.
+        :param is_cancelled: A check for whether the artwork is no longer wanted.
+        """
+        text: TrackText | None = None
+        if self.display.text.metadata:
+            text = await self._track_text(report)
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
         if report.image_url:
-            try:
-                thumbnail = await self.mass.metadata.get_thumbnail(
-                    report.image_url,
-                    provider="builtin",
-                    size=64,
-                    image_format="PNG",
-                )
-                if isinstance(thumbnail, bytes):
-                    return (
-                        await asyncio.to_thread(
-                            encode_tuneshine_webp,
-                            thumbnail,
-                            animation=self.display.animation,
-                            tuned=self.display.tuned_parameters,
-                            text=text,
-                        ),
-                        True,
-                    )
-                self.logger.warning(
-                    "Unable to process artwork for %s: Music Assistant returned non-binary artwork",
-                    report.uri,
-                )
-            except (MediaNotFoundError, TuneshineImageError) as err:
-                self.logger.warning("Unable to process artwork for %s: %s", report.uri, err)
+            artwork = await self._remote_artwork(report, text, is_cancelled)
+            if artwork is not None:
+                return artwork
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
         placeholder = await asyncio.to_thread(
             get_placeholder_webp,
             report.album,
@@ -828,8 +1019,176 @@ class TuneshineScrobbleHandler:
             animation=self.display.animation,
             tuned=self.display.tuned,
             text=text,
+            is_cancelled=is_cancelled,
         )
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
         return placeholder, False
+
+    async def _remote_artwork(
+        self,
+        report: MediaItemPlaybackProgressReport,
+        text: TrackText | None,
+        is_cancelled: Callable[[], bool] | None,
+    ) -> tuple[bytes, bool] | None:
+        """
+        Fetch and encode the artwork URL of a track, if it can be read.
+
+        :param report: The playback report of the track.
+        :param text: The text drawn over the artwork, if any.
+        :param is_cancelled: A check for whether the artwork is no longer wanted.
+        :returns: The encoded artwork, or None when its URL could not be used.
+        """
+        thumbnail: object = None
+        try:
+            thumbnail = await self.mass.metadata.get_thumbnail(
+                report.image_url or "",
+                provider="builtin",
+                size=64,
+                image_format="PNG",
+            )
+        except (MediaNotFoundError, TuneshineImageError) as err:
+            self.logger.warning("Unable to process artwork for %s: %s", report.uri, err)
+        if is_cancelled is not None and is_cancelled():
+            raise ArtworkCancelledError
+        if not isinstance(thumbnail, bytes):
+            if thumbnail is not None:
+                self.logger.warning(
+                    "Unable to process artwork for %s: Music Assistant returned non-binary artwork",
+                    report.uri,
+                )
+            return None
+        try:
+            encoded = await asyncio.to_thread(
+                encode_tuneshine_webp,
+                thumbnail,
+                animation=self.display.animation,
+                tuned=self.display.tuned_parameters,
+                text=text,
+                is_cancelled=is_cancelled,
+            )
+        except TuneshineImageError as err:
+            self.logger.warning("Unable to process artwork for %s: %s", report.uri, err)
+            return None
+        return encoded, True
+
+    def _maybe_prefetch_next(self, report: MediaItemPlaybackProgressReport) -> None:
+        """
+        Start preparing the next queued track's artwork near the end of the current track.
+
+        :param report: The playback report of the track that is playing.
+        """
+        if not report.is_playing or report.duration <= 0:
+            return
+        if not report.fully_played and report.seconds_played < report.duration * PREFETCH_THRESHOLD:
+            return
+        next_report = self._next_track_report(report)
+        if next_report is None:
+            return
+        key = self._artwork_cache_key(next_report)
+        if key in self._artwork_cache or key in self._prefetch_tracks:
+            return
+        track = _InFlightTrack(uri=next_report.uri)
+
+        async def _prefetch() -> None:
+            try:
+                await self._load_artwork(next_report, is_cancelled=lambda: track.cancelled)
+            except ArtworkCancelledError:
+                pass
+            except Exception as err:  # noqa: BLE001 - a prefetch must never fail a report
+                self.logger.debug("Unable to prefetch artwork for %s: %s", next_report.uri, err)
+            finally:
+                if self._prefetch_tracks.get(key) is track:
+                    self._prefetch_tasks.pop(key, None)
+                    self._prefetch_tracks.pop(key, None)
+
+        self._prefetch_tracks[key] = track
+        self._prefetch_tasks[key] = asyncio.create_task(_prefetch())
+
+    def _next_track_report(
+        self, report: MediaItemPlaybackProgressReport
+    ) -> MediaItemPlaybackProgressReport | None:
+        """
+        Build a playback report for the next track in the playing queue, if there is one.
+
+        :param report: The playback report of the current track.
+        """
+        next_item = self._next_queue_item(report)
+        if next_item is None or not getattr(next_item, "available", True):
+            return None
+        media_item = getattr(next_item, "media_item", None)
+        if media_item is None:
+            return None
+        media_type = getattr(media_item, "media_type", None) or getattr(
+            next_item, "media_type", MediaType.UNKNOWN
+        )
+        if media_type not in SUPPORTED_MEDIA_TYPES:
+            return None
+        uri = getattr(media_item, "uri", None) or getattr(next_item, "uri", None)
+        if not uri or uri == report.uri:
+            return None
+        image = getattr(media_item, "image", None)
+        artists = getattr(media_item, "artists", None) or []
+        album_item = getattr(media_item, "album", None)
+        duration = getattr(next_item, "duration", None) or getattr(media_item, "duration", 0)
+        return MediaItemPlaybackProgressReport(
+            uri=uri,
+            media_type=media_type,
+            name=getattr(media_item, "name", None) or getattr(next_item, "name", None) or uri,
+            version=getattr(media_item, "version", None),
+            artist=getattr(media_item, "artist_str", None) or _first_name(artists),
+            album=getattr(album_item, "name", None) if album_item is not None else None,
+            album_artist=_album_artist(album_item),
+            image_url=self._prefetch_image_url(image, uri),
+            duration=float(duration or 0),
+            seconds_played=0,
+            fully_played=False,
+            is_playing=False,
+            userid=report.userid,
+            player_id=report.player_id,
+        )
+
+    def _next_queue_item(self, report: MediaItemPlaybackProgressReport) -> QueueItem | None:
+        """
+        Return the next queue item after the playing track, if the queue names one.
+
+        :param report: The playback report of the current track.
+        """
+        queues = getattr(self.mass, "player_queues", None)
+        if report.player_id is None or queues is None:
+            return None
+        try:
+            queue = queues.get_active_queue(report.player_id)
+            if queue is None:
+                return None
+            current = getattr(queue, "current_item", None)
+            if current is None:
+                current = queues.get_item(queue.queue_id, getattr(queue, "current_index", None))
+            if current is None or getattr(current, "uri", None) != report.uri:
+                return None
+            next_item: QueueItem | None = queues.get_next_item(
+                queue.queue_id, current.queue_item_id
+            )
+        except Exception as err:  # noqa: BLE001 - a missing queue must not fail a report
+            self.logger.debug("Unable to find the next track to prefetch: %s", err)
+            return None
+        return next_item
+
+    def _prefetch_image_url(self, image: MediaItemImage | None, uri: str) -> str | None:
+        """
+        Return the image URL of a prefetched track, or None when it has no image.
+
+        :param image: The track's image, as the music controller holds it.
+        :param uri: The uri of the track, for the debug log.
+        """
+        if image is None:
+            return None
+        try:
+            url: str = self.mass.metadata.get_image_url(image, prefer_proxy=False)
+        except Exception as err:  # noqa: BLE001 - prefetch falls back to placeholder
+            self.logger.debug("Unable to get prefetch artwork URL for %s: %s", uri, err)
+            return None
+        return url
 
     async def _track_text(self, report: MediaItemPlaybackProgressReport) -> TrackText:
         """
@@ -843,23 +1202,27 @@ class TuneshineScrobbleHandler:
         :param report: The playback report of the track.
         """
         overlay = self.display.text
-        if not overlay.metadata:
+        metadata = overlay.metadata
+        if not metadata:
             return TrackText(overlay=overlay)
-        values = {
-            METADATA_TITLE: report.name,
-            METADATA_ARTIST: report.artist or "",
-            METADATA_ALBUM: report.album or "",
-            METADATA_ALBUM_ARTIST: report.album_artist or "",
-            METADATA_VERSION: report.version or "",
-            METADATA_DURATION: _format_duration(report.duration),
-        }
+        values: dict[str, str] = {}
+        if METADATA_TITLE in metadata:
+            values[METADATA_TITLE] = report.name
+        if METADATA_ARTIST in metadata:
+            values[METADATA_ARTIST] = report.artist or ""
+        if METADATA_ALBUM in metadata:
+            values[METADATA_ALBUM] = report.album or ""
+        if METADATA_ALBUM_ARTIST in metadata:
+            values[METADATA_ALBUM_ARTIST] = report.album_artist or ""
+        if METADATA_VERSION in metadata:
+            values[METADATA_VERSION] = report.version or ""
+        if METADATA_DURATION in metadata:
+            values[METADATA_DURATION] = _format_duration(report.duration)
         if wanted := overlay.looked_up_metadata:
             values.update(await self._looked_up_metadata(report, wanted))
         return TrackText(
             overlay=overlay,
-            values=tuple(
-                sorted((name, value) for name, value in values.items() if name in overlay.metadata)
-            ),
+            values=tuple(sorted(values.items())),
         )
 
     async def _looked_up_metadata(
@@ -970,6 +1333,14 @@ class TuneshineScrobbleHandler:
             upload_ms,
             metrics.since_report_ms,
         )
+
+
+@dataclass(eq=False, slots=True)
+class _InFlightTrack:
+    """One track's artwork being generated, which a newer track can abandon."""
+
+    uri: str
+    cancelled: bool = False
 
 
 @dataclass(frozen=True, slots=True)

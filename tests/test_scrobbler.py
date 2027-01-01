@@ -822,7 +822,7 @@ def test_placeholder_generation_stops_when_its_track_is_cancelled() -> None:
 
 
 async def test_next_track_artwork_is_prefetched_near_the_end_and_reused() -> None:
-    """The last minute of a track prepares the next queued track's image before it starts."""
+    """At 90 % of a track the next queued track's image is ready before it starts."""
     device = _RecordingDevice()
     mass = _FakeMass()
     next_image = SimpleNamespace(url="https://images.example/next.webp")
@@ -863,11 +863,11 @@ async def test_next_track_artwork_is_prefetched_near_the_end_and_reused() -> Non
 
     await handler.on_media_item_played(_report())
     calls_after_current = len(mass.metadata.calls)
-    await handler.on_media_item_played(_report(seconds_played=120))
+    await handler.on_media_item_played(_report(seconds_played=179))
     assert len(mass.metadata.calls) == calls_after_current
     assert not handler._prefetch_tracks
 
-    await handler.on_media_item_played(_report(seconds_played=140))
+    await handler.on_media_item_played(_report(seconds_played=180))
     for _ in range(200):
         if not handler._prefetch_tracks:
             break
@@ -948,7 +948,7 @@ async def test_prefetch_uses_the_stream_duration_the_report_will_carry() -> None
         display=TuneshineDisplayOptions(device_id=None, text=overlay),
     )
 
-    await handler.on_media_item_played(_report(seconds_played=140))
+    await handler.on_media_item_played(_report(seconds_played=180))
     for _ in range(200):
         if not handler._prefetch_tracks:
             break

@@ -90,12 +90,9 @@ CLEAR_BUFFER_SECONDS: Final[float] = 5.0
 # prefetched before its playback starts needs no new download, rendering or upload encode.
 ARTWORK_CACHE_SIZE: Final[int] = 10
 
-# The share of a track that has played, or the time left to play, when the artwork of the next
-# queued track is prepared in the background so starting it only has to upload the image. The
-# server reports playback progress every 30 seconds, so a threshold of 90 % alone misses the
-# last report of many tracks; the lead time makes sure the last reports of a track trigger it.
+# The share of a track that has played when the artwork of the next queued track is prepared
+# in the background, so starting it only has to upload the image.
 PREFETCH_THRESHOLD: Final[float] = 0.9
-PREFETCH_LEAD_SECONDS: Final[float] = 60.0
 
 # The most time an unload may spend clearing displays: the server waits for every provider
 # to unload, and a device that no longer answers must not hold the shutdown up.
@@ -1091,13 +1088,7 @@ class TuneshineScrobbleHandler:
         """
         if not report.is_playing or report.duration <= 0:
             return
-        if not report.fully_played and (
-            report.seconds_played == 0
-            or (
-                report.seconds_played < report.duration * PREFETCH_THRESHOLD
-                and report.duration - report.seconds_played > PREFETCH_LEAD_SECONDS
-            )
-        ):
+        if not report.fully_played and report.seconds_played < report.duration * PREFETCH_THRESHOLD:
             return
         next_report = self._next_track_report(report)
         if next_report is None:

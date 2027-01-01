@@ -60,6 +60,12 @@ from tuneshine_scrobble.images import (
     get_album_colors,
     get_placeholder_webp,
 )
+from tuneshine_scrobble.text import (
+    METADATA_DURATION,
+    TextBlock,
+    TextLine,
+    TextOverlay,
+)
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
@@ -816,7 +822,7 @@ def test_placeholder_generation_stops_when_its_track_is_cancelled() -> None:
 
 
 async def test_next_track_artwork_is_prefetched_near_the_end_and_reused() -> None:
-    """At 90 % of a track the next queued track's image is ready before it starts."""
+    """The last minute of a track prepares the next queued track's image before it starts."""
     device = _RecordingDevice()
     mass = _FakeMass()
     next_image = SimpleNamespace(url="https://images.example/next.webp")
@@ -857,11 +863,11 @@ async def test_next_track_artwork_is_prefetched_near_the_end_and_reused() -> Non
 
     await handler.on_media_item_played(_report())
     calls_after_current = len(mass.metadata.calls)
-    await handler.on_media_item_played(_report(seconds_played=179))
+    await handler.on_media_item_played(_report(seconds_played=120))
     assert len(mass.metadata.calls) == calls_after_current
     assert not handler._prefetch_tracks
 
-    await handler.on_media_item_played(_report(seconds_played=180))
+    await handler.on_media_item_played(_report(seconds_played=140))
     for _ in range(200):
         if not handler._prefetch_tracks:
             break
@@ -892,6 +898,76 @@ async def test_next_track_artwork_is_prefetched_near_the_end_and_reused() -> Non
         "library://track/2",
     ]
     assert device.payloads[-1]["trackName"] == "Next"
+
+
+async def test_prefetch_uses_the_stream_duration_the_report_will_carry() -> None:
+    """A probed stream duration identifies the same prefetched artwork as the next report."""
+    device = _RecordingDevice()
+    mass = _FakeMass()
+    next_image = SimpleNamespace(url="https://images.example/next.webp")
+    next_media = SimpleNamespace(
+        uri="library://track/2",
+        media_type=MediaType.TRACK,
+        name="Next",
+        version=None,
+        artist_str="Next Artist",
+        artists=[SimpleNamespace(name="Next Artist")],
+        album=SimpleNamespace(name="Next Album"),
+        image=next_image,
+        duration=180,
+    )
+    next_item = SimpleNamespace(
+        available=True,
+        media_item=next_media,
+        image=None,
+        name="Next Artist - Next",
+        duration=180,
+        streamdetails=SimpleNamespace(duration=180.437),
+        queue_item_id="item-2",
+        uri="library://track/2",
+    )
+    current_item = SimpleNamespace(uri="library://track/1", queue_item_id="item-1")
+    queue = SimpleNamespace(queue_id="queue-1", current_item=current_item)
+
+    class _Queues:
+        def get_active_queue(self, player_id: str) -> object | None:
+            return queue if player_id == "player-1" else None
+
+        def get_next_item(self, queue_id: str, cur_index: str) -> object | None:
+            if queue_id == "queue-1" and cur_index == "item-1":
+                return next_item
+            return None
+
+    mass.player_queues = _Queues()  # type: ignore[attr-defined]
+    overlay = TextOverlay(
+        top=TextBlock(lines=(TextLine(metadata=METADATA_DURATION),)),
+    )
+    handler = _handler(
+        device,
+        mass=mass,
+        display=TuneshineDisplayOptions(device_id=None, text=overlay),
+    )
+
+    await handler.on_media_item_played(_report(seconds_played=140))
+    for _ in range(200):
+        if not handler._prefetch_tracks:
+            break
+        await asyncio.sleep(0.01)
+    calls_before_next = len(mass.metadata.calls)
+    await handler.on_media_item_played(
+        _report(
+            uri="library://track/2",
+            name="Next",
+            version=None,
+            artist="Next Artist",
+            album="Next Album",
+            image_url="https://images.example/next.webp",
+            duration=180.437,
+        )
+    )
+
+    assert len(mass.metadata.calls) == calls_before_next
+    assert device.payloads[-1]["itemId"] == "library://track/2"
 
 
 def _webp_chunks(data: bytes) -> list[tuple[bytes, bytes]]:

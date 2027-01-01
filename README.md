@@ -98,9 +98,9 @@ away.
 
 Generated track images are kept in a small in-memory cache of the ten most recent tracks, including
 prefetched ones, and the cache is dropped when the plugin unloads or reloads. When playback reaches
-90 % of a track, the artwork of the next item in the playing queue is prepared in the background;
-it is not uploaded until that track actually starts. A report for a newer track cancels artwork
-still being generated for an older one instead of waiting for it or uploading it.
+90 % of a track, or its last minute, the artwork of the next item in the playing queue is prepared
+in the background; it is not uploaded until that track actually starts. A report for a newer track
+cancels artwork still being generated for an older one instead of waiting for it or uploading it.
 
 With debug logging on, the plugin logs what each track cost end to end: how long the image took to
 generate, how long it took to upload to each device, how big the image is, and how long passed

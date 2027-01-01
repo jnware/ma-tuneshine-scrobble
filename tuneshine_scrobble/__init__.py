@@ -90,9 +90,12 @@ CLEAR_BUFFER_SECONDS: Final[float] = 5.0
 # prefetched before its playback starts needs no new download, rendering or upload encode.
 ARTWORK_CACHE_SIZE: Final[int] = 10
 
-# The share of a track that has played when the artwork of the next queued track is prepared
-# in the background, so starting it only has to upload the image.
+# The share of a track that has played, or the time left to play, when the artwork of the next
+# queued track is prepared in the background so starting it only has to upload the image. The
+# server reports playback progress every 30 seconds, so a threshold of 90 % alone misses the
+# last report of many tracks; the lead time makes sure the last reports of a track trigger it.
 PREFETCH_THRESHOLD: Final[float] = 0.9
+PREFETCH_LEAD_SECONDS: Final[float] = 60.0
 
 # The most time an unload may spend clearing displays: the server waits for every provider
 # to unload, and a device that no longer answers must not hold the shutdown up.
@@ -837,7 +840,9 @@ class TuneshineScrobbleHandler:
         logged and skipped, and the whole attempt is bounded, so a silent device never delays
         the shutdown of the server.
         """
-        self.clear_caches()
+        prefetch_tasks = self.clear_caches()
+        if prefetch_tasks:
+            await asyncio.gather(*prefetch_tasks, return_exceptions=True)
         for hardware_id in self.devices:
             self.cancel_clear(hardware_id)
         try:
@@ -855,19 +860,21 @@ class TuneshineScrobbleHandler:
                 CLEAR_ON_UNLOAD_TIMEOUT,
             )
 
-    def clear_caches(self) -> None:
-        """Drop cached artwork and stop any background prefetch, as on unload or reload."""
+    def clear_caches(self) -> list[asyncio.Task[None]]:
+        """Drop cached artwork and stop any background prefetch, returning cancelled tasks."""
         self._artwork_cache.clear()
         for track in self._in_flight.values():
             track.cancelled = True
         for track in self._prefetch_tracks.values():
             track.cancelled = True
-        for task in self._prefetch_tasks.values():
+        prefetch_tasks = list(self._prefetch_tasks.values())
+        for task in prefetch_tasks:
             task.cancel()
         self._in_flight.clear()
         self._prefetch_tasks.clear()
         self._prefetch_tracks.clear()
         self._last_playing_uri = None
+        return prefetch_tasks
 
     async def _clear_on_unload(self, device: TuneshineDevice) -> None:
         """Clear the display of one device while unloading, never raising."""
@@ -917,17 +924,21 @@ class TuneshineScrobbleHandler:
 
         :param report: The playback report of the track.
         """
-        track = (
+        overlay = self.display.text
+        metadata = overlay.metadata
+        return (
             report.uri,
-            report.name,
-            report.version,
-            report.artist,
-            report.album,
-            report.album_artist,
-            report.duration,
             report.image_url,
+            report.album,
+            report.artist,
+            report.name if METADATA_TITLE in metadata else None,
+            report.version if METADATA_VERSION in metadata else None,
+            report.album_artist if METADATA_ALBUM_ARTIST in metadata else None,
+            report.duration if METADATA_DURATION in metadata else None,
+            self.display.animation,
+            self.display.tuned,
+            overlay,
         )
-        return (track, self.display.animation, self.display.tuned, self.display.text)
 
     def _cached_artwork(self, key: tuple[object, ...]) -> tuple[bytes, bool] | None:
         """
@@ -1080,7 +1091,13 @@ class TuneshineScrobbleHandler:
         """
         if not report.is_playing or report.duration <= 0:
             return
-        if not report.fully_played and report.seconds_played < report.duration * PREFETCH_THRESHOLD:
+        if not report.fully_played and (
+            report.seconds_played == 0
+            or (
+                report.seconds_played < report.duration * PREFETCH_THRESHOLD
+                and report.duration - report.seconds_played > PREFETCH_LEAD_SECONDS
+            )
+        ):
             return
         next_report = self._next_track_report(report)
         if next_report is None:
@@ -1103,7 +1120,19 @@ class TuneshineScrobbleHandler:
                     self._prefetch_tracks.pop(key, None)
 
         self._prefetch_tracks[key] = track
-        self._prefetch_tasks[key] = asyncio.create_task(_prefetch())
+        task = asyncio.create_task(_prefetch())
+        task.add_done_callback(self._log_prefetch_failure)
+        self._prefetch_tasks[key] = task
+
+    def _log_prefetch_failure(self, task: asyncio.Task[None]) -> None:
+        """
+        Retrieve a prefetch task's unexpected failure so asyncio does not report it as lost.
+
+        :param task: The finished prefetch task.
+        """
+        if task.cancelled() or (err := task.exception()) is None:
+            return
+        self.logger.debug("Prefetch artwork task failed: %s", err)
 
     def _next_track_report(
         self, report: MediaItemPlaybackProgressReport
@@ -1130,7 +1159,9 @@ class TuneshineScrobbleHandler:
         image = getattr(media_item, "image", None)
         artists = getattr(media_item, "artists", None) or []
         album_item = getattr(media_item, "album", None)
-        duration = getattr(next_item, "duration", None) or getattr(media_item, "duration", 0)
+        streamdetails = getattr(next_item, "streamdetails", None)
+        stream_duration = getattr(streamdetails, "duration", None)
+        duration = stream_duration or getattr(next_item, "duration", None) or 3 * 3600
         return MediaItemPlaybackProgressReport(
             uri=uri,
             media_type=media_type,
@@ -1140,7 +1171,7 @@ class TuneshineScrobbleHandler:
             album=getattr(album_item, "name", None) if album_item is not None else None,
             album_artist=_album_artist(album_item),
             image_url=self._prefetch_image_url(image, uri),
-            duration=float(duration or 0),
+            duration=float(duration),
             seconds_played=0,
             fully_played=False,
             is_playing=False,

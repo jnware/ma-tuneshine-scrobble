@@ -10,8 +10,7 @@ from typing import Final
 
 from PIL import Image
 
-from tuneshine_scrobble.errors import ArtworkCancelledError
-
+from .errors import ArtworkCancelledError
 from .parameters import (
     ARTWORK_SIZE,
     COUNT,

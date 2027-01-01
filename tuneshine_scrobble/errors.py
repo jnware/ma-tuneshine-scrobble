@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
+from .animations.errors import ArtworkCancelledError
 
-class ArtworkCancelledError(Exception):
-    """Artwork generation was abandoned before it finished."""
+__all__ = ["ArtworkCancelledError"]
